@@ -50,6 +50,7 @@ export interface Pile {
   deviceNo?: string
   gunCount?: number
   status?: string
+  notifyEnabled?: boolean
   guns?: Gun[]
 }
 
@@ -76,6 +77,7 @@ export type StationPayload = Omit<Station, 'id' | 'status' | 'piles' | 'guns' | 
 export interface PilePayload {
   stationId: string
   gunCount: number
+  notifyEnabled?: boolean
 }
 
 export interface Wallet {
@@ -120,7 +122,10 @@ export interface Reservation {
   id: string
   stationId: string
   gunId: string
+  gunCode?: string
   userId?: string
+  name?: string
+  phone?: string
   startAt: string
   status: ReservationStatus
   stationName?: string
@@ -142,13 +147,20 @@ export interface Order {
   id: string
   orderNo?: string
   stationId?: string
+  stationName?: string
   gunId?: string
+  gunCode?: string
   userId?: string
+  name?: string
+  phone?: string
   status: OrderStatus
   amountCents?: number
+  energyWh?: number
   energyKwh?: number
   startTime?: string
+  startAt?: string
   endTime?: string
+  endAt?: string
   createdAt?: string
   settledAt?: string
 }

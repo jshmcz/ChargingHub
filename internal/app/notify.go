@@ -14,6 +14,7 @@ type notifyJob struct {
 	ID       int64
 	TenantID int64
 	UserID   int64
+	GunID    int64
 	Event    string
 	Subject  string
 	Body     string
@@ -111,8 +112,8 @@ func (a *App) putSMTP(w http.ResponseWriter, r *http.Request) {
 func (a *App) listNotifications(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
-	query := `SELECT n.id,n.event,n.subject,n.body,n.status,n.error,n.created_at,n.sent_at,u.phone
-		FROM notifications n LEFT JOIN users u ON u.id=n.user_id WHERE 1=1`
+	query := `SELECT n.id,n.event,n.subject,n.body,n.status,n.error,n.created_at,n.sent_at,u.phone,COALESCE(u.name,''),COALESCE(g.gun_code,'')
+		FROM notifications n LEFT JOIN users u ON u.id=n.user_id LEFT JOIN guns g ON g.id=n.gun_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
 		query += ` AND n.tenant_id=?`
@@ -135,28 +136,34 @@ func (a *App) listNotifications(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id int64
-		var event, subject, body, status, errText, created, sent, phone string
-		if err = rows.Scan(&id, &event, &subject, &body, &status, &errText, &created, &sent, &phone); err != nil {
+		var event, subject, body, status, errText, created, sent, phone, name, gunCode string
+		if err = rows.Scan(&id, &event, &subject, &body, &status, &errText, &created, &sent, &phone, &name, &gunCode); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "event": event, "subject": subject, "body": body,
-			"status": status, "error": errText, "createdAt": created, "sentAt": sent, "phone": phone})
+			"status": status, "error": errText, "createdAt": created, "sentAt": sent, "phone": phone,
+			"name": name, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (a *App) enqueueNotify(tenantID, userID int64, event, subject, body string) {
+// enqueueNotify 入队通知。gunID 为可选参数（充电类通知传入），用于桩级通知开关判断。
+func (a *App) enqueueNotify(tenantID, userID int64, event, subject, body string, gunID ...int64) {
 	if a.notifyCh == nil {
 		return
 	}
-	res, err := a.DB.Exec(`INSERT INTO notifications(tenant_id,user_id,event,subject,body,status,created_at) VALUES(?,?,?,?,?,?,?)`,
-		tenantID, userID, event, subject, body, "queued", now())
+	var gun int64
+	if len(gunID) > 0 {
+		gun = gunID[0]
+	}
+	res, err := a.DB.Exec(`INSERT INTO notifications(tenant_id,user_id,gun_id,event,subject,body,status,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+		tenantID, userID, gun, event, subject, body, "queued", now())
 	if err != nil {
 		return
 	}
 	id, _ := res.LastInsertId()
-	job := notifyJob{ID: id, TenantID: tenantID, UserID: userID, Event: event, Subject: subject, Body: body}
+	job := notifyJob{ID: id, TenantID: tenantID, UserID: userID, GunID: gun, Event: event, Subject: subject, Body: body}
 	select {
 	case a.notifyCh <- job:
 	default:
@@ -183,6 +190,15 @@ func (a *App) sendNotify(job notifyJob) {
 	if err != nil || enabled == 0 {
 		a.markNotify(job.ID, "disabled", "SMTP 未启用")
 		return
+	}
+	// 桩级通知开关：充电类通知携带枪 ID，若所属桩关闭了通知则跳过发信。
+	if job.GunID > 0 {
+		var notifyEnabled int
+		err = a.DB.QueryRow(`SELECT p.notify_enabled FROM piles p JOIN guns g ON g.pile_id=p.id WHERE g.id=?`, job.GunID).Scan(&notifyEnabled)
+		if err == nil && notifyEnabled == 0 {
+			a.markNotify(job.ID, "pile_disabled", "该充电枪所属桩已关闭邮件通知")
+			return
+		}
 	}
 	var email string
 	if err = a.DB.QueryRow(`SELECT u.email FROM users u JOIN tenant_users tu ON tu.user_id=u.id

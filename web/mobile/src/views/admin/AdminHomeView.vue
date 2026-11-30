@@ -24,11 +24,12 @@ const auth = useAuthStore()
     <CellGroup inset>
       <Cell title="用户管理" label="查询、创建与编辑用户" icon="friends-o" is-link to="/admin/users" />
       <Cell title="场站管理" label="场站、充电桩与充电枪" icon="shop-o" is-link to="/admin/stations" />
+      <Cell title="预约管理" label="查看与取消本租户预约" icon="calendar-o" is-link to="/admin/reservations" />
       <Cell title="充值 / 退款" label="钱包余额与现金流水" icon="balance-list-o" is-link to="/admin/wallet" />
     </CellGroup>
 
     <div class="card card--pad admin-note">
-      <p class="muted">操作员账号可管理用户与场站，但无退款权限。</p>
+      <p class="muted">租户管理员可管理用户、场站、预约与资金。</p>
       <p class="muted">所有金额以分为单位提交，页面展示时换算为元。</p>
     </div>
   </div>

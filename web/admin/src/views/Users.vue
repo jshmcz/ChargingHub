@@ -18,7 +18,6 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="820">
-        <el-table-column prop="id" label="ID" width="80" />
         <el-table-column prop="name" label="姓名" min-width="120" />
         <el-table-column prop="phone" label="手机号" min-width="140" />
         <el-table-column prop="email" label="邮箱" min-width="180" />
@@ -90,7 +89,6 @@
           <el-form-item label="角色" prop="role">
             <el-select v-model="createForm.role" style="width: 100%">
               <el-option label="租户管理员" value="tenant_admin" />
-              <el-option label="操作员" value="operator" />
               <el-option label="充电用户" value="user" />
             </el-select>
           </el-form-item>

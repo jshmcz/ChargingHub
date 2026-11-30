@@ -39,7 +39,7 @@ onMounted(load)
         <Cell
           v-for="item in orders"
           :key="item.id"
-          :title="`订单 ${String(item.orderNo ?? item.id).slice(0, 16)}`"
+          :title="item.stationName || `订单 ${String(item.orderNo ?? item.id).slice(0, 16)}`"
         >
           <template #value>
             <div class="col order-value">

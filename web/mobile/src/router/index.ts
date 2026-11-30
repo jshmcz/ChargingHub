@@ -82,6 +82,12 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/admin/AdminWalletView.vue'),
     meta: { title: '充值 / 退款', roles: ['super', 'tenant_admin', 'operator'] },
   },
+  {
+    path: '/admin/reservations',
+    name: 'AdminReservations',
+    component: () => import('@/views/admin/AdminReservationsView.vue'),
+    meta: { title: '预约管理', roles: ['super', 'tenant_admin', 'operator'] },
+  },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]
 

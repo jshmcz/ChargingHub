@@ -8,34 +8,34 @@ import (
 )
 
 type Station struct {
-	ID                    int64
-	TenantID              int64
-	Name                  string
-	Address               string
-	AreaCode              string
-	AreaName              string
-	DefaultStartTime      string
-	StartThresholdCents   int64
-	StopThresholdCents    int64
-	WarnThresholdCents    int64
-	SettlementTimeoutHrs  int64
-	PriceCentsPerKWh      int64
-	Status                string
+	ID                   int64
+	TenantID             int64
+	Name                 string
+	Address              string
+	AreaCode             string
+	AreaName             string
+	DefaultStartTime     string
+	StartThresholdCents  int64
+	StopThresholdCents   int64
+	WarnThresholdCents   int64
+	SettlementTimeoutHrs int64
+	PriceCentsPerKWh     int64
+	Status               string
 }
 
 type stationReq struct {
-	TenantID              int64  `json:"tenantId"`
-	Name                  string `json:"name"`
-	Address               string `json:"address"`
-	AreaCode              string `json:"areaCode"`
-	AreaName              string `json:"areaName"`
-	DefaultStartTime      string `json:"defaultStartTime"`
-	StartThresholdCents   int64  `json:"startThresholdCents"`
-	StopThresholdCents    int64  `json:"stopThresholdCents"`
-	WarnThresholdCents    int64  `json:"warnThresholdCents"`
-	SettlementTimeoutHrs  int64  `json:"settlementTimeoutHours"`
-	PriceCentsPerKWh      int64  `json:"priceCentsPerKwh"`
-	Status                string `json:"status"`
+	TenantID             int64  `json:"tenantId"`
+	Name                 string `json:"name"`
+	Address              string `json:"address"`
+	AreaCode             string `json:"areaCode"`
+	AreaName             string `json:"areaName"`
+	DefaultStartTime     string `json:"defaultStartTime"`
+	StartThresholdCents  int64  `json:"startThresholdCents"`
+	StopThresholdCents   int64  `json:"stopThresholdCents"`
+	WarnThresholdCents   int64  `json:"warnThresholdCents"`
+	SettlementTimeoutHrs int64  `json:"settlementTimeoutHours"`
+	PriceCentsPerKWh     int64  `json:"priceCentsPerKwh"`
+	Status               string `json:"status"`
 }
 
 func normalizeStation(req *stationReq) {
@@ -179,15 +179,16 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 }
 
 type pileReq struct {
-	TenantID  int64  `json:"tenantId"`
-	StationID int64  `json:"stationId"`
-	DeviceNo  string `json:"deviceNo"`
-	GunCount  int    `json:"gunCount"`
+	TenantID      int64  `json:"tenantId"`
+	StationID     int64  `json:"stationId"`
+	DeviceNo      string `json:"deviceNo"`
+	GunCount      int    `json:"gunCount"`
+	NotifyEnabled *bool  `json:"notifyEnabled"`
 }
 
 func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.last_seen_at,COALESCE(s.name,''),
+	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.notify_enabled,p.last_seen_at,COALESCE(s.name,''),
 		COALESCE(t.name,''),p.tenant_id,
 		(SELECT COUNT(*) FROM guns g WHERE g.pile_id=p.id) FROM piles p
 		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id`
@@ -208,12 +209,14 @@ func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 		var id, stationID, tenantID int64
 		var deviceNo, status, lastSeen, stationName, tenantName string
 		var gunCount int
-		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &lastSeen, &stationName, &tenantName, &tenantID, &gunCount); err != nil {
+		var notifyEnabled int
+		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &notifyEnabled, &lastSeen, &stationName, &tenantName, &tenantID, &gunCount); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "stationId": stationID, "deviceNo": deviceNo, "status": status,
-			"lastSeenAt": lastSeen, "stationName": stationName, "tenantName": tenantName, "tenantId": tenantID, "gunCount": gunCount})
+			"notifyEnabled": notifyEnabled == 1, "lastSeenAt": lastSeen, "stationName": stationName,
+			"tenantName": tenantName, "tenantId": tenantID, "gunCount": gunCount})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -266,8 +269,12 @@ func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	res, err := tx.Exec(`INSERT INTO piles(tenant_id,station_id,device_no,secret,status,created_at) VALUES(?,?,?,?,?,?)`,
-		tenantID, req.StationID, req.DeviceNo, secret, "pending", now())
+	notifyFlag := 1 // 未显式传入时默认开启，兼容旧客户端
+	if req.NotifyEnabled != nil && !*req.NotifyEnabled {
+		notifyFlag = 0
+	}
+	res, err := tx.Exec(`INSERT INTO piles(tenant_id,station_id,device_no,secret,status,notify_enabled,created_at) VALUES(?,?,?,?,?,?,?)`,
+		tenantID, req.StationID, req.DeviceNo, secret, "pending", notifyFlag, now())
 	if err != nil {
 		tx.Rollback()
 		writeErr(w, err)
@@ -303,7 +310,8 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Status string `json:"status"`
+		Status        string `json:"status"`
+		NotifyEnabled *bool  `json:"notifyEnabled"`
 	}
 	if err = decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
@@ -312,12 +320,26 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 	if req.Status == "" {
 		req.Status = "active"
 	}
-	if current(r).Role == "super" {
-		_, err = a.DB.Exec(`UPDATE piles SET status=? WHERE id=?`, req.Status, id)
-	} else {
-		_, err = a.DB.Exec(`UPDATE piles SET status=? WHERE id=? AND tenant_id=?`, req.Status, id, current(r).TenantID)
+	s := current(r)
+	var notifyArg any
+	sqlTail := ` SET status=?`
+	args := []any{req.Status}
+	if req.NotifyEnabled != nil {
+		if *req.NotifyEnabled {
+			notifyArg = 1
+		} else {
+			notifyArg = 0
+		}
+		sqlTail += `,notify_enabled=?`
+		args = append(args, notifyArg)
 	}
-	if err != nil {
+	query := `UPDATE piles` + sqlTail + ` WHERE id=?`
+	args = append(args, id)
+	if s.Role != "super" {
+		query += ` AND tenant_id=?`
+		args = append(args, s.TenantID)
+	}
+	if _, err = a.DB.Exec(query, args...); err != nil {
 		writeErr(w, err)
 		return
 	}

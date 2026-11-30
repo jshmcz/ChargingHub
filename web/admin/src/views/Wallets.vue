@@ -13,9 +13,9 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="760">
-        <el-table-column v-if="auth.isEndUser" prop="tenantName" label="所属租户" min-width="160" />
-        <el-table-column v-else prop="id" label="ID" width="90" />
-        <el-table-column v-if="!auth.isEndUser" prop="userId" label="用户ID" width="110" />
+        <el-table-column prop="tenantName" label="所属租户" min-width="150" />
+        <el-table-column prop="name" label="用户姓名" min-width="130" />
+        <el-table-column prop="phone" label="手机号" min-width="150" />
         <el-table-column label="余额" min-width="140">
           <template #default="{ row }">{{ formatCents(row.balanceCents) }}</template>
         </el-table-column>

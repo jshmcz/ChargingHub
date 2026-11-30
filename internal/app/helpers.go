@@ -141,8 +141,12 @@ func requireRoles(roles ...string) func(http.HandlerFunc) http.HandlerFunc {
 				next(w, r)
 				return
 			}
+			// operator 已并入 tenant_admin：历史 operator 账号按租户管理员对待。
+			if role == "operator" {
+				role = "tenant_admin"
+			}
 			for _, x := range roles {
-				if role == x {
+				if role == x || (x == "operator" && role == "tenant_admin") {
 					next(w, r)
 					return
 				}

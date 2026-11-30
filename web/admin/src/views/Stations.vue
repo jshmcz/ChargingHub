@@ -7,7 +7,6 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="1100">
-        <el-table-column prop="id" label="ID" width="80" />
         <el-table-column v-if="auth.isSuper" prop="tenantName" label="所属租户" min-width="140" />
         <el-table-column prop="name" label="名称" min-width="140" />
         <el-table-column label="所在地区" min-width="140">

@@ -38,8 +38,9 @@ func (a *App) walletID(tenantID, tuID int64) (int64, int64, error) {
 func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
-	query := `SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,u.id,u.phone,u.name
-		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id WHERE 1=1`
+	query := `SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,u.id,u.phone,u.name,COALESCE(t.name,'')
+		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN tenants t ON t.id=w.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
 		query += ` AND w.tenant_id=?`
@@ -63,13 +64,13 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, tenantID, tuID, balance, uid int64
-		var status, phone, name string
-		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &uid, &phone, &name); err != nil {
+		var status, phone, name, tenantName string
+		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &uid, &phone, &name, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "tenantId": tenantID, "tenantUserId": tuID, "userId": uid,
-			"balanceCents": balance, "status": status, "phone": phone, "name": name})
+			"balanceCents": balance, "status": status, "phone": phone, "name": name, "tenantName": tenantName})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -77,7 +78,7 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
-	query := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,u.phone
+	query := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,u.phone,u.name,u.id
 		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -101,15 +102,16 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id int64
-		var kind, method, voucher, remark, bizNo, created, phone string
+		var id, userID int64
+		var kind, method, voucher, remark, bizNo, created, phone, name string
 		var amount, after int64
-		if err = rows.Scan(&id, &kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created, &phone); err != nil {
+		if err = rows.Scan(&id, &kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created, &phone, &name, &userID); err != nil {
 			writeErr(w, err)
 			return
 		}
-		out = append(out, map[string]any{"id": id, "kind": kind, "amountCents": amount, "balanceAfter": after,
-			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created, "phone": phone})
+		out = append(out, map[string]any{"id": id, "kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
+			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created,
+			"phone": phone, "name": name, "userId": userID})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -167,7 +169,7 @@ func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		out = append(out, map[string]any{"kind": kind, "amountCents": amount, "balanceAfter": after,
+		out = append(out, map[string]any{"kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
 			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created})
 	}
 	writeJSON(w, http.StatusOK, out)

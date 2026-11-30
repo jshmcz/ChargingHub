@@ -13,12 +13,17 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="940">
-        <el-table-column prop="id" label="ID" width="90" />
-        <el-table-column prop="userId" label="用户ID" width="100" />
-        <el-table-column prop="type" label="类型" width="140" />
-        <el-table-column prop="title" label="标题" min-width="160" />
-        <el-table-column prop="content" label="内容" min-width="240" show-overflow-tooltip />
-        <el-table-column prop="status" label="状态" width="110" />
+        <el-table-column label="类型" width="130">
+          <template #default="{ row }">{{ notifyEventText(row.event) }}</template>
+        </el-table-column>
+        <el-table-column prop="name" label="用户姓名" min-width="120" />
+        <el-table-column prop="phone" label="手机号" min-width="140" />
+        <el-table-column prop="gunCode" label="枪编号" min-width="170" />
+        <el-table-column prop="subject" label="标题" min-width="160" />
+        <el-table-column prop="body" label="内容" min-width="240" show-overflow-tooltip />
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">{{ notifyStatusText(row.status) }}</template>
+        </el-table-column>
         <el-table-column label="时间" min-width="170">
           <template #default="{ row }">{{ formatDate(row.createdAt) }}</template>
         </el-table-column>
@@ -42,8 +47,21 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { notificationsApi } from '@/api/notifications'
 import type { Notification } from '@/api/types'
-import { formatDate } from '@/utils/format'
+import { formatDate, notifyEventText } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+
+function notifyStatusText(status: string): string {
+  const map: Record<string, string> = {
+    queued: '待发送',
+    sent: '已发送',
+    failed: '发送失败',
+    dropped: '已丢弃',
+    disabled: '未启用',
+    no_email: '无邮箱',
+    pile_disabled: '桩已关闭',
+  }
+  return map[status] || status
+}
 
 const auth = useAuthStore()
 const loading = ref(false)

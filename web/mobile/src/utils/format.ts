@@ -86,7 +86,7 @@ export function reservationStatusType(status?: string | null): VantTagType {
 const ROLE_TEXT: Record<string, string> = {
   super: '平台超管',
   tenant_admin: '租户管理员',
-  operator: '租户操作员',
+  operator: '租户管理员',
   user: '充电用户',
 }
 

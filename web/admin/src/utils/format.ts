@@ -22,8 +22,38 @@ export function formatDate(value?: string): string {
 const ROLE_TEXT: Record<string, string> = {
   super: '平台超管',
   tenant_admin: '租户管理员',
-  operator: '租户操作员',
+  operator: '租户管理员', // operator 已并入 tenant_admin
   user: '充电用户',
+}
+
+/** 资金流水类型中文名 */
+const LEDGER_KIND_TEXT: Record<string, string> = {
+  recharge: '充值',
+  refund: '退款',
+  charge: '充电扣费',
+  consume: '充电消费',
+  settle: '结算',
+}
+
+export function ledgerKindText(kind?: string): string {
+  return LEDGER_KIND_TEXT[kind || ''] || kind || '其他'
+}
+
+/** 通知事件中文名 */
+const NOTIFY_EVENT_TEXT: Record<string, string> = {
+  reserved: '预约成功',
+  reservation_cancelled: '预约取消',
+  reservation_failed: '预约失败',
+  charge_started: '充电启动',
+  settled: '充电结算',
+  low_balance: '余额预警',
+  auto_stopped: '自动停止',
+  recharge: '钱包充值',
+  refund: '钱包退款',
+}
+
+export function notifyEventText(event?: string): string {
+  return NOTIFY_EVENT_TEXT[event || ''] || event || '通知'
 }
 
 export function roleText(role?: string): string {

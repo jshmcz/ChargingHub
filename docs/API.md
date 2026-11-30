@@ -16,8 +16,8 @@
 | role | 说明 |
 | --- | --- |
 | `super` | 平台超管，管理租户 |
-| `tenant_admin` | 租户管理员，全量业务权限 |
-| `operator` | 租户操作员，除退款/SMTP 配置外同 tenant_admin |
+| `tenant_admin` | 租户管理员，全量业务权限（含预约管理、充值/退款、SMTP） |
+| `operator` | 已并入 `tenant_admin`，不再新建；历史账号按租户管理员对待 |
 | `user` | 充电用户，只能看自己的数据 |
 
 ## 认证
@@ -51,30 +51,30 @@
   `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150}`
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
 - `PUT /api/stations/{id}`（同上字段）
-- `GET|POST /api/piles`；POST body `{stationId,gunCount}` → 服务端自动生成桩和枪，**不接受 deviceNo**
+- `GET|POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 16 位 = 场站 `areaCode`(6) + 全局流水(10，补 0)；枪编号 18 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
   - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,secret,gunCount,gunCodes[],qrTokens[]}`。
-- `PUT /api/piles/{id}` body `{status}`
+- `PUT /api/piles/{id}` body `{status? ,notifyEnabled?}` → 可单独改状态或邮件通知开关
 - `GET /api/guns?stationId=` → 枪列表含 `gunCode`(18位)、`qrToken`
 - `GET /api/guns/{id}/qrcode` → 该枪二维码 PNG（内容 = 全局域名 + `/m/#/charge?token=<qrToken>`，单个下载；需先配域名）
 - `POST /api/piles/{id}/regenerate-secret`（重置设备密钥）
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
-- `GET /api/wallets?userId=` → 钱包列表（含 balanceCents）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
-- `GET /api/ledgers?userId=` → 流水列表，范围同上。
+- `GET /api/wallets?userId=` → 钱包列表（含 `balanceCents`、`name`、`phone`、`tenantName`）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
+- `GET /api/ledgers?userId=` → 流水列表，范围同上；返回 `kind`/`type`（充值 recharge、退款 refund、充电消费 consume/settle）、`bizNo`、`name`、`phone`。
 - `POST /api/wallet/recharge` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（仅 `super`/`tenant_admin`，目标用户必须是对应租户的 `user` 角色）
 - `POST /api/wallet/refund` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（同上）
   - 校验：余额足够；该用户在该租户下无 `charging`/`pending_settle` 订单；无 `pending`/`active` 预约单。已结算历史订单不拦截。
 
 预约与订单：
 
-- `GET /api/reservations?userId=`
+- `GET /api/reservations?userId=` → 预约列表；返回 `gunCode`（18 位枪编号）、`stationName`、`name`、`phone`。租户管理员可查看并取消本租户全部预约。
 - `POST /api/reservations` body `{stationId,gunId}`
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?userId=`
+- `GET /api/orders?userId=` → 订单列表；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
@@ -82,7 +82,8 @@
 - `GET|PUT /api/smtp?tenantId=` body `{host,port,username,password,from,encryption:"none|ssl|starttls",enabled}`
   - 租户管理员只能读写本租户配置；平台超管必须通过 `tenantId` 指定目标租户，不能写 `tenant_id=0`。
   - 配置只用于该租户的订单/预约/充电通知；发送前校验收件用户也属于同一租户。
-- `GET /api/notifications?userId=` → 发送记录
+  - 桩级开关：`piles.notifyEnabled`（新建桩可设，后续可改）。充电类通知（预约/启动/结算/预警/停充）携带枪 ID，发送时若所属桩关闭通知则跳过发信，记录状态为 `pile_disabled`；钱包充值/退款通知不受桩开关影响。
+- `GET /api/notifications?userId=` → 发送记录；返回 `event`、`subject`、`body`、`name`、`phone`、`gunCode`、`status`。
 
 ## 用户端
 

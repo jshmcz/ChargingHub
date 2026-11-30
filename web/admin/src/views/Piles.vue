@@ -15,8 +15,7 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="1000">
-        <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="deviceNo" label="设备编号" min-width="160" />
+        <el-table-column prop="deviceNo" label="桩编号" min-width="160" />
         <el-table-column label="所属场站" min-width="140">
           <template #default="{ row }">{{ stationName(row.stationId) }}</template>
         </el-table-column>
@@ -38,6 +37,16 @@
             <el-tag :type="row.status === 'online' ? 'success' : 'info'">
               {{ statusText(row.status) }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="邮件通知" width="110">
+          <template #default="{ row }">
+            <el-switch
+              :model-value="row.notifyEnabled !== false"
+              active-text="开"
+              inactive-text="关"
+              @change="(val: boolean) => toggleNotify(row, val)"
+            />
           </template>
         </el-table-column>
         <el-table-column label="操作" width="300" fixed="right">
@@ -73,6 +82,12 @@
           <el-input-number v-model="form.gunCount" :min="1" :max="32" />
           <div class="text-muted" style="margin-top: 4px; font-size: 12px">
             桩编号按场站区划码自动生成，每把枪自动分配 18 位编号和二维码
+          </div>
+        </el-form-item>
+        <el-form-item label="邮件通知">
+          <el-switch v-model="form.notifyEnabled" active-text="开启" inactive-text="关闭" />
+          <div class="text-muted" style="font-size: 12px">
+            关闭后本桩所有充电事件的邮件通知将不再发送（站点级 SMTP 需先启用）
           </div>
         </el-form-item>
       </el-form>
@@ -204,6 +219,16 @@ async function toggleStatus(row: Pile) {
   }
 }
 
+async function toggleNotify(row: Pile, enabled: boolean) {
+  try {
+    await pilesApi.updateNotify(row.id, enabled)
+    row.notifyEnabled = enabled
+    ElMessage.success(enabled ? '已开启邮件通知' : '已关闭邮件通知')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
 async function regenerate(row: Pile) {
   try {
     await ElMessageBox.confirm('重置后旧密钥立即失效，确认继续？', '提示', { type: 'warning' })
@@ -249,14 +274,14 @@ async function downloadQr(gun: Gun) {
 const createVisible = ref(false)
 const saving = ref(false)
 const formRef = ref<FormInstance>()
-const form = reactive({ stationId: 0, gunCount: 1 })
+const form = reactive({ stationId: 0, gunCount: 1, notifyEnabled: true })
 
 const rules: FormRules = {
   stationId: [{ required: true, message: '请选择场站', trigger: 'change' }],
 }
 
 function openCreate() {
-  Object.assign(form, { stationId: filterStationId.value || 0, gunCount: 1 })
+  Object.assign(form, { stationId: filterStationId.value || 0, gunCount: 1, notifyEnabled: true })
   createVisible.value = true
 }
 
@@ -270,6 +295,7 @@ async function create() {
   const payload: PileInput = {
     stationId: form.stationId,
     gunCount: form.gunCount,
+    notifyEnabled: form.notifyEnabled,
   }
   saving.value = true
   try {

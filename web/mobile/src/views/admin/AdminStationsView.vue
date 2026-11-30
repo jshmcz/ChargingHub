@@ -11,6 +11,7 @@ import {
   NavBar,
   Popup,
   PullRefresh,
+  Switch,
   Tag,
   showConfirmDialog,
   showDialog,
@@ -43,7 +44,7 @@ const stationForm = reactive({
 const pileOpen = ref(false)
 const pileStationId = ref('')
 const savingPile = ref(false)
-const pileForm = reactive({ gunCount: '1' })
+const pileForm = reactive({ gunCount: '1', notifyEnabled: true })
 const pileStatusMap = reactive<Record<string, string>>({})
 
 const currentStation = computed(
@@ -161,6 +162,7 @@ async function onRefresh(): Promise<void> {
 function openPiles(station: Station): void {
   pileStationId.value = station.id
   pileForm.gunCount = '1'
+  pileForm.notifyEnabled = true
   pileOpen.value = true
 }
 
@@ -175,6 +177,7 @@ async function createPile(): Promise<void> {
     await stationApi.createPile({
       stationId: pileStationId.value,
       gunCount,
+      notifyEnabled: pileForm.notifyEnabled,
     })
     showToast({ type: 'success', message: '充电桩已创建，编号自动生成' })
     await load()
@@ -195,6 +198,16 @@ async function savePileStatus(pile: Pile): Promise<void> {
     await stationApi.updatePile(pile.id, status)
     showToast({ type: 'success', message: '状态已更新' })
     await load()
+  } catch {
+    // 统一由 request.ts 提示
+  }
+}
+
+async function togglePileNotify(pile: Pile, value: boolean): Promise<void> {
+  try {
+    await stationApi.updatePileNotify(pile.id, value)
+    pile.notifyEnabled = value
+    showToast({ type: 'success', message: value ? '已开启邮件通知' : '已关闭邮件通知' })
   } catch {
     // 统一由 request.ts 提示
   }
@@ -286,6 +299,11 @@ onMounted(load)
         <div class="section-title">新增充电桩</div>
         <Field v-model="pileForm.gunCount" label="枪数量" type="digit" placeholder="1" />
         <div class="muted" style="padding: 0 16px 8px; font-size: 12px">桩编号按场站区划码自动生成，每把枪自动分配 18 位编号</div>
+        <Cell title="邮件通知" label="关闭后本桩充电事件不发邮件">
+          <template #right-icon>
+            <Switch v-model="pileForm.notifyEnabled" size="22px" />
+          </template>
+        </Cell>
         <div class="pile-actions">
           <Button block type="primary" :loading="savingPile" @click="createPile">添加桩</Button>
         </div>
@@ -304,7 +322,15 @@ onMounted(load)
             :label="`枪数 ${pile.gunCount ?? '-'}`"
           >
             <template #value>
-              <Tag size="medium" type="default">{{ pile.status || '未知状态' }}</Tag>
+              <div class="col" style="align-items: flex-end; gap: 6px">
+                <Tag size="medium" type="default">{{ pile.status || '未知状态' }}</Tag>
+                <div class="muted" style="font-size: 12px">邮件通知</div>
+                <Switch
+                  :model-value="pile.notifyEnabled !== false"
+                  size="20px"
+                  @change="(v: boolean) => togglePileNotify(pile, v)"
+                />
+              </div>
             </template>
           </Cell>
           <Cell v-for="pile in stationPiles" :key="`${pile.id}-op`" title="状态与密钥">

@@ -13,12 +13,13 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="980">
-        <el-table-column prop="id" label="ID" width="90" />
-        <el-table-column prop="userId" label="用户ID" width="100" />
+        <el-table-column prop="bizNo" label="流水号" min-width="160" />
+        <el-table-column prop="name" label="用户姓名" min-width="120" />
+        <el-table-column prop="phone" label="手机号" min-width="140" />
         <el-table-column label="类型" width="110">
           <template #default="{ row }">
             <el-tag :type="row.type === 'refund' ? 'danger' : 'success'">
-              {{ typeText(row.type) }}
+              {{ ledgerKindText(row.type) }}
             </el-tag>
           </template>
         </el-table-column>
@@ -53,7 +54,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ledgersApi } from '@/api/wallets'
 import type { Ledger } from '@/api/types'
-import { formatCents, formatDate } from '@/utils/format'
+import { formatCents, formatDate, ledgerKindText } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
@@ -85,16 +86,6 @@ async function load() {
 }
 
 onMounted(load)
-
-function typeText(type: string): string {
-  const map: Record<string, string> = {
-    recharge: '充值',
-    refund: '退款',
-    charge: '充电扣费',
-    settle: '结算',
-  }
-  return map[type] || type
-}
 
 function methodText(method: string): string {
   const map: Record<string, string> = {

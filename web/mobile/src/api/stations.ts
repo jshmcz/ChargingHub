@@ -31,6 +31,10 @@ export const stationApi = {
     return put<Pile>(`/piles/${id}`, { status })
   },
 
+  updatePileNotify(id: string, notifyEnabled: boolean): Promise<Pile> {
+    return put<Pile>(`/piles/${id}`, { notifyEnabled })
+  },
+
   regenerateSecret(id: string): Promise<{ secret: string }> {
     return post<{ secret: string }>(`/piles/${id}/regenerate-secret`)
   },

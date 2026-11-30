@@ -77,7 +77,7 @@ func (a *App) createReservation(w http.ResponseWriter, r *http.Request) {
 	id, _ := res.LastInsertId()
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "startAt": startAt.Format(time.RFC3339), "status": "pending"})
 	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "reserved", "预约成功",
-		"已预约场站「"+st.Name+"」，预计启动时间 "+startAt.Format("2006-01-02 15:04")+"。用户不可修改启动时间，当天过点自动顺延次日。")
+		"已预约场站「"+st.Name+"」，预计启动时间 "+startAt.Format("2006-01-02 15:04")+"。用户不可修改启动时间，当天过点自动顺延次日。", g.ID)
 }
 
 func (a *App) userIDOfTenantUser(tuID int64) int64 {
@@ -89,9 +89,10 @@ func (a *App) userIDOfTenantUser(tuID int64) int64 {
 func (a *App) listReservations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
-	query := `SELECT rs.id,rs.gun_id,rs.start_at,rs.status,st.name,u.phone,u.name,rs.created_at
+	query := `SELECT rs.id,rs.gun_id,rs.start_at,rs.status,st.name,u.phone,u.name,u.id,rs.created_at,COALESCE(g.gun_code,'')
 		FROM reservations rs JOIN stations st ON st.id=rs.station_id
-		JOIN tenant_users tu ON tu.id=rs.tenant_user_id JOIN users u ON u.id=tu.user_id WHERE 1=1`
+		JOIN tenant_users tu ON tu.id=rs.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN guns g ON g.id=rs.gun_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
 		query += ` AND rs.tenant_id=?`
@@ -113,14 +114,14 @@ func (a *App) listReservations(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, gunID int64
-		var startAt, status, stationName, phone, name, created string
-		if err = rows.Scan(&id, &gunID, &startAt, &status, &stationName, &phone, &name, &created); err != nil {
+		var id, gunID, userID int64
+		var startAt, status, stationName, phone, name, created, gunCode string
+		if err = rows.Scan(&id, &gunID, &startAt, &status, &stationName, &phone, &name, &userID, &created, &gunCode); err != nil {
 			writeErr(w, err)
 			return
 		}
-		out = append(out, map[string]any{"id": id, "gunId": gunID, "startAt": startAt, "status": status,
-			"stationName": stationName, "phone": phone, "name": name, "createdAt": created})
+		out = append(out, map[string]any{"id": id, "gunId": gunID, "gunCode": gunCode, "startAt": startAt, "startTime": startAt, "status": status,
+			"stationName": stationName, "phone": phone, "name": name, "userId": userID, "createdAt": created})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -132,11 +133,11 @@ func (a *App) cancelReservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := current(r)
-	var tuID, uid int64
+	var tuID, uid, gunID int64
 	var stName, startAt string
-	err = a.DB.QueryRow(`SELECT rs.tenant_user_id,st.name,u.id,rs.start_at FROM reservations rs
+	err = a.DB.QueryRow(`SELECT rs.tenant_user_id,st.name,u.id,rs.start_at,rs.gun_id FROM reservations rs
 		JOIN stations st ON st.id=rs.station_id JOIN tenant_users tu ON tu.id=rs.tenant_user_id JOIN users u ON u.id=tu.user_id
-		WHERE rs.id=? AND rs.tenant_id=?`, id, s.TenantID).Scan(&tuID, &stName, &uid, &startAt)
+		WHERE rs.id=? AND rs.tenant_id=?`, id, s.TenantID).Scan(&tuID, &stName, &uid, &startAt, &gunID)
 	if err != nil {
 		writeErr(w, fail(404, "预约不存在"))
 		return
@@ -157,7 +158,7 @@ func (a *App) cancelReservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, true)
-	a.enqueueNotify(s.TenantID, uid, "reservation_cancelled", "预约已取消", "场站「"+stName+"」的预约已取消，原启动时间 "+startAt+"。")
+	a.enqueueNotify(s.TenantID, uid, "reservation_cancelled", "预约已取消", "场站「"+stName+"」的预约已取消，原启动时间 "+startAt+"。", gunID)
 }
 
 func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
@@ -207,7 +208,7 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		a.Sender.SendCommand(g.DeviceNo, g.GunCode, "START", strconv.FormatInt(orderID, 10))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": orderID, "orderId": orderID, "status": "charging"})
-	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_started", "充电已启动", "场站「"+st.Name+"」充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。")
+	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_started", "充电已启动", "场站「"+st.Name+"」充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。", g.ID)
 }
 
 func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
@@ -257,9 +258,9 @@ func (a *App) insertOrder(tenantID, stationID, gunID, tuID, reservationID int64)
 func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
-	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,st.name,u.phone,u.name
+	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
-		WHERE 1=1`
+		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
 		query += ` AND o.tenant_id=?`
@@ -281,16 +282,16 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id int64
-		var status, startAt, endAt, settleAt, stationName, phone, name string
+		var id, userID int64
+		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode string
 		var energyWh, amount int64
-		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &stationName, &phone, &name); err != nil {
+		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &stationName, &phone, &name, &userID, &gunCode); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "status": status, "startAt": startAt, "endAt": endAt,
-			"settleAt": settleAt, "energyWh": energyWh, "amountCents": amount, "stationName": stationName,
-			"phone": phone, "name": name})
+			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh, "amountCents": amount,
+			"stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -322,10 +323,10 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) settleOrder(orderID int64) error {
-	var tenantID, tuID, stationID, energyWh, price int64
-	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,s.price_cents_per_kwh
+	var tenantID, tuID, stationID, energyWh, price, gunID int64
+	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,s.price_cents_per_kwh,o.gun_id
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &price)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &price, &gunID)
 	if err != nil {
 		return err
 	}
@@ -353,8 +354,8 @@ func (a *App) settleOrder(orderID int64) error {
 	_, err = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,settle_at=? WHERE id=?`, amount, now(), orderID)
 	if err == nil {
 		a.enqueueNotify(tenantID, a.userIDOfTenantUser(tuID), "settled", "充电已结算",
-			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，用电 " + strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64)+
-				" 度，金额 "+moneyText(amount)+"，余额 "+moneyText(after)+"。")
+			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，用电 "+strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64)+
+				" 度，金额 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
 	}
 	return err
 }
@@ -399,7 +400,7 @@ func (a *App) schedulerTick() {
 		if err != nil || balance < st.StartThresholdCents {
 			a.closeReservation(d.id, "failed")
 			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
-				"余额不足或钱包异常，预约已取消，请充值后重新预约。")
+				"余额不足或钱包异常，预约已取消，请充值后重新预约。", d.gid)
 			continue
 		}
 		var gun gunInfo
@@ -418,7 +419,7 @@ func (a *App) schedulerTick() {
 			a.Sender.SendCommand(gun.DeviceNo, gun.GunCode, "START", strconv.FormatInt(orderID, 10))
 		}
 		a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "charge_started", "预约充电已启动",
-			"场站「"+st.Name+"」预约充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。")
+			"场站「"+st.Name+"」预约充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。", d.gid)
 	}
 
 	rows, err = a.DB.Query(`SELECT o.id,o.tenant_id,o.gun_id,o.tenant_user_id,s.stop_threshold_cents,s.warn_threshold_cents
@@ -450,7 +451,7 @@ func (a *App) schedulerTick() {
 			if last, ok := a.warned[v.id]; !ok || time.Since(last) > time.Hour {
 				a.warned[v.id] = time.Now()
 				a.enqueueNotify(v.tid, a.userIDOfTenantUser(v.tu), "low_balance", "余额预警",
-					"当前余额 "+moneyText(balance)+"，低于预警值，请及时充值，否则将自动断电。")
+					"当前余额 "+moneyText(balance)+"，低于预警值，请及时充值，否则将自动断电。", v.gid)
 			}
 		}
 	}
@@ -461,9 +462,9 @@ func (a *App) schedulerTick() {
 		return
 	}
 	type pending struct {
-		id     int64
-		hours  int64
-		endAt  string
+		id    int64
+		hours int64
+		endAt string
 	}
 	var pendings []pending
 	for rows.Next() {
@@ -499,7 +500,7 @@ func (a *App) stopOrderByScheduler(orderID, gunID int64, reason string) {
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
 	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE id=?`, gunID)
 	_, _ = a.DB.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, now(), gunID)
-	a.enqueueNotify(tid, a.userIDOfTenantUser(tuID), "auto_stopped", "充电已自动停止", reason+"，订单 "+strconv.FormatInt(orderID, 10)+" 待结算。")
+	a.enqueueNotify(tid, a.userIDOfTenantUser(tuID), "auto_stopped", "充电已自动停止", reason+"，订单 "+strconv.FormatInt(orderID, 10)+" 待结算。", gunID)
 }
 
 func moneyText(cents int64) string {

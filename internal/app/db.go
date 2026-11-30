@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS piles (
   device_no TEXT NOT NULL UNIQUE,
   secret TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
+  notify_enabled INTEGER NOT NULL DEFAULT 1,
   last_seen_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
@@ -168,6 +169,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   event TEXT NOT NULL,
   subject TEXT NOT NULL DEFAULT '',
   body TEXT NOT NULL DEFAULT '',
+  gun_id INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'queued',
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -229,6 +231,8 @@ func migrateColumns(db *sql.DB) error {
 		{"guns", "gun_code", "TEXT NOT NULL DEFAULT ''"},
 		{"guns", "qr_token", "TEXT NOT NULL DEFAULT ''"},
 		{"device_commands", "gun_code", "TEXT NOT NULL DEFAULT ''"},
+		{"piles", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"notifications", "gun_id", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)

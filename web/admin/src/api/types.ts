@@ -81,6 +81,11 @@ export interface Pile {
   deviceNo: string
   secret: string
   status: PileStatus
+  notifyEnabled?: boolean
+  stationName?: string
+  tenantName?: string
+  tenantId?: number
+  gunCount?: number
   guns?: Gun[]
   createdAt?: string
 }
@@ -90,6 +95,8 @@ export interface Wallet {
   userId: number
   tenantId?: number
   tenantName?: string
+  name?: string
+  phone?: string
   balanceCents: number
   status?: string
   frozen?: boolean
@@ -98,8 +105,13 @@ export interface Wallet {
 export interface Ledger {
   id: number
   userId: number
+  name?: string
+  phone?: string
   amountCents: number
+  balanceAfter?: number
+  kind?: LedgerType
   type: LedgerType
+  bizNo?: string
   method: string
   voucherNo: string
   remark: string
@@ -109,9 +121,12 @@ export interface Ledger {
 export interface Reservation {
   id: number
   userId: number
+  name?: string
+  phone?: string
   stationId: number
-  gunId: number
   stationName?: string
+  gunId: number
+  gunCode?: string
   startTime: string
   status: ReservationStatus
   createdAt?: string
@@ -120,12 +135,18 @@ export interface Reservation {
 export interface Order {
   id: number
   userId: number
+  name?: string
+  phone?: string
   stationId: number
+  stationName?: string
   gunId: number
+  gunCode?: string
   status: OrderStatus
   amountCents: number
+  energyWh?: number
   startTime?: string
   endTime?: string
+  settleAt?: string
   createdAt?: string
 }
 
@@ -141,11 +162,15 @@ export interface SmtpConfig {
 
 export interface Notification {
   id: number
-  userId: number
-  type: string
-  title: string
-  content: string
+  event: string
+  name?: string
+  phone?: string
+  gunCode?: string
+  subject: string
+  body: string
   status: string
+  error?: string
+  sentAt?: string
   createdAt?: string
 }
 

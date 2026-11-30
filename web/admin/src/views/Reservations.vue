@@ -13,12 +13,13 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="900">
-        <el-table-column prop="id" label="ID" width="90" />
-        <el-table-column prop="userId" label="用户ID" width="100" />
-        <el-table-column label="场站" min-width="140">
+        <el-table-column prop="id" label="预约号" width="100" />
+        <el-table-column prop="name" label="用户姓名" min-width="120" />
+        <el-table-column prop="phone" label="手机号" min-width="140" />
+        <el-table-column label="场站" min-width="150">
           <template #default="{ row }">{{ row.stationName || row.stationId }}</template>
         </el-table-column>
-        <el-table-column prop="gunId" label="枪ID" width="100" />
+        <el-table-column prop="gunCode" label="枪编号" min-width="180" />
         <el-table-column label="预约启动时间" min-width="180">
           <template #default="{ row }">{{ formatDate(row.startTime) }}</template>
         </el-table-column>

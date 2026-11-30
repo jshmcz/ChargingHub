@@ -192,8 +192,11 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tenantID = req.TenantID
-		if req.Role == "tenant_admin" || req.Role == "operator" || req.Role == "user" {
+		if req.Role == "tenant_admin" || req.Role == "user" {
 			role = req.Role
+		} else if req.Role == "operator" {
+			// operator 已并入 tenant_admin，不再创建操作员角色。
+			role = "tenant_admin"
 		}
 	}
 
