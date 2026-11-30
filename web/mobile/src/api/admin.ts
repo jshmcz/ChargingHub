@@ -41,11 +41,11 @@ export const adminApi = {
     return put<Tenant>(`/tenants/${id}`, payload)
   },
 
-  smtp(): Promise<SmtpConfig> {
-    return get<SmtpConfig>('/smtp')
+  smtp(tenantId?: string): Promise<SmtpConfig> {
+    return get<SmtpConfig>('/smtp', { tenantId })
   },
 
-  updateSmtp(payload: SmtpConfig): Promise<SmtpConfig> {
-    return put<SmtpConfig>('/smtp', payload)
+  updateSmtp(payload: SmtpConfig, tenantId?: string): Promise<SmtpConfig> {
+    return put<SmtpConfig>(`/smtp${tenantId ? `?tenantId=${tenantId}` : ''}`, payload)
   },
 }

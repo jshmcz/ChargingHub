@@ -39,7 +39,7 @@
               v-if="auth.canRecharge"
               link
               type="primary"
-              @click="openOp('recharge', row.userId, row.tenantId)"
+              @click="openOp('recharge', row)"
             >
               线下充值
             </el-button>
@@ -47,7 +47,7 @@
               v-if="auth.canRefund"
               link
               type="warning"
-              @click="openOp('refund', row.userId, row.tenantId)"
+              @click="openOp('refund', row)"
             >
               线下退款
             </el-button>
@@ -81,8 +81,8 @@
             <el-option v-for="t in tenants" :key="t.id" :label="t.name" :value="t.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="用户ID" prop="userId">
-          <el-input-number v-model="form.userId" :min="1" :controls="false" style="width: 100%" />
+        <el-form-item label="用户">
+          <span class="user-display">{{ opUserLabel }}</span>
         </el-form-item>
         <el-form-item label="金额(元)" prop="amountYuan">
           <el-input-number v-model="form.amountYuan" :min="0.01" :precision="2" style="width: 100%" />
@@ -177,17 +177,18 @@ const form = reactive({
   voucherNo: '',
   remark: '',
 })
+const opUserLabel = ref('')
 
 const rules: FormRules = {
-  userId: [{ required: true, message: '请输入用户ID', trigger: 'blur' }],
   amountYuan: [{ required: true, message: '请输入金额', trigger: 'blur' }],
 }
 
-function openOp(type: 'recharge' | 'refund', userId: number, tenantId?: number) {
+function openOp(type: 'recharge' | 'refund', row: Wallet) {
   opType.value = type
+  opUserLabel.value = `${row.name || row.phone || '未知用户'}（${row.phone || '—'}）`
   Object.assign(form, {
-    userId: userId || 0,
-    tenantId: Number(tenantId || tenants.value[0]?.id || 0),
+    userId: row.userId || 0,
+    tenantId: Number(row.tenantId || tenants.value[0]?.id || 0),
     amountYuan: 0,
     method: 'cash',
     voucherNo: '',
@@ -225,3 +226,9 @@ async function submit() {
   }
 }
 </script>
+
+<style scoped>
+.user-display {
+  font-weight: 600;
+}
+</style>

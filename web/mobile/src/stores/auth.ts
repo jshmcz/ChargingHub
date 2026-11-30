@@ -23,7 +23,11 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isLogged = computed(() => !!token.value)
   const isManager = computed(() => MANAGE_ROLES.includes(role.value))
+  const isSuper = computed(() => role.value === 'super')
   const canRefund = computed(
+    () => role.value === 'super' || role.value === 'tenant_admin',
+  )
+  const canConfigSmtp = computed(
     () => role.value === 'super' || role.value === 'tenant_admin',
   )
 
@@ -73,7 +77,9 @@ export const useAuthStore = defineStore('auth', () => {
     user,
     isLogged,
     isManager,
+    isSuper,
     canRefund,
+    canConfigSmtp,
     setAuth,
     setMe,
     clearAuth,

@@ -88,6 +88,12 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/admin/AdminReservationsView.vue'),
     meta: { title: '预约管理', roles: ['super', 'tenant_admin', 'operator'] },
   },
+  {
+    path: '/admin/smtp',
+    name: 'AdminSmtp',
+    component: () => import('@/views/admin/AdminSmtpView.vue'),
+    meta: { title: 'SMTP 邮件配置', roles: ['super', 'tenant_admin'] },
+  },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]
 

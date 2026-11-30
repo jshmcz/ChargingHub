@@ -26,6 +26,14 @@ const auth = useAuthStore()
       <Cell title="场站管理" label="场站、充电桩与充电枪" icon="shop-o" is-link to="/admin/stations" />
       <Cell title="预约管理" label="查看与取消本租户预约" icon="calendar-o" is-link to="/admin/reservations" />
       <Cell title="充值 / 退款" label="钱包余额与现金流水" icon="balance-list-o" is-link to="/admin/wallet" />
+      <Cell
+        v-if="auth.canConfigSmtp"
+        title="SMTP 邮件配置"
+        label="租户自己的发件邮箱与授权码"
+        icon="bell-o"
+        is-link
+        to="/admin/smtp"
+      />
     </CellGroup>
 
     <div class="card card--pad admin-note">

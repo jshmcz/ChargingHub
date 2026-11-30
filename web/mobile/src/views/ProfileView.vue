@@ -48,9 +48,8 @@ async function logout(): Promise<void> {
     </div>
 
     <CellGroup inset>
-      <Cell title="用户 ID" :value="auth.user?.id || '-'" />
+      <Cell title="用户" :value="auth.user ? `${auth.user.name || '—'}（${auth.user.phone || '—'}）` : '-'" />
       <Cell title="邮箱" :value="auth.user?.email || '-'" />
-      <Cell title="租户 ID" :value="auth.tenantId || '-'" />
     </CellGroup>
 
     <div class="section-title">功能</div>
