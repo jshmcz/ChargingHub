@@ -11,6 +11,7 @@ import {
   NavBar,
   Popup,
   PullRefresh,
+  Search,
   Switch,
   Tag,
   showConfirmDialog,
@@ -23,6 +24,7 @@ import { formatCents } from '@/utils/format'
 
 const stations = ref<Station[]>([])
 const piles = ref<Pile[]>([])
+const keywordFilter = ref('')
 const loading = ref(true)
 const refreshing = ref(false)
 
@@ -143,7 +145,11 @@ async function saveStation(): Promise<void> {
 async function load(): Promise<void> {
   loading.value = true
   try {
-    const [stationData, pileData] = await Promise.all([stationApi.list(), stationApi.piles()])
+    const kw = keywordFilter.value.trim()
+    const [stationData, pileData] = await Promise.all([
+      stationApi.list(kw || undefined),
+      stationApi.piles(kw || undefined),
+    ])
     stations.value = stationData || []
     piles.value = pileData || []
     piles.value.forEach((pile) => {
@@ -244,6 +250,20 @@ onMounted(load)
         <Icon name="plus" size="20" @click="openCreate" />
       </template>
     </NavBar>
+
+    <div class="search-bar">
+      <Search
+        v-model="keywordFilter"
+        placeholder="搜索场站 / 桩编号 / 租户"
+        show-action
+        @search="load"
+        @clear="load"
+      >
+        <template #action>
+          <div @click="load">搜索</div>
+        </template>
+      </Search>
+    </div>
 
     <PullRefresh v-model="refreshing" @refresh="onRefresh">
       <div v-if="loading" class="page-loading">
@@ -352,6 +372,10 @@ onMounted(load)
 </template>
 
 <style scoped>
+.search-bar {
+  padding: 10px 12px 2px;
+}
+
 .station-value {
   align-items: flex-end;
   gap: 4px;

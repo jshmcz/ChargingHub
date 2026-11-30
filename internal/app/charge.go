@@ -89,6 +89,7 @@ func (a *App) userIDOfTenantUser(tuID int64) int64 {
 func (a *App) listReservations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT rs.id,rs.gun_id,rs.start_at,rs.status,st.name,u.phone,u.name,u.id,rs.created_at,COALESCE(g.gun_code,'')
 		FROM reservations rs JOIN stations st ON st.id=rs.station_id
 		JOIN tenant_users tu ON tu.id=rs.tenant_user_id JOIN users u ON u.id=tu.user_id
@@ -104,6 +105,10 @@ func (a *App) listReservations(w http.ResponseWriter, r *http.Request) {
 	} else if userID > 0 {
 		query += ` AND u.id=?`
 		args = append(args, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY rs.id DESC LIMIT 300`
 	rows, err := a.DB.Query(query, args...)
@@ -258,6 +263,7 @@ func (a *App) insertOrder(tenantID, stationID, gunID, tuID, reservationID int64)
 func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
@@ -272,6 +278,10 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	} else if userID > 0 {
 		query += ` AND u.id=?`
 		args = append(args, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY o.id DESC LIMIT 500`
 	rows, err := a.DB.Query(query, args...)

@@ -5,10 +5,17 @@
     </div>
 
     <div v-if="!auth.isEndUser" class="table-toolbar">
-      <span class="text-muted">按用户 ID 筛选</span>
-      <el-input-number v-model="userIdFilter" :min="0" :controls="false" placeholder="用户ID" />
+      <span class="text-muted">按用户筛选</span>
+      <el-input
+        v-model="keywordFilter"
+        placeholder="输入用户姓名或手机号模糊查询"
+        clearable
+        style="width: 260px"
+        @keyup.enter="load"
+        @clear="load"
+      />
       <el-button @click="load">查询</el-button>
-      <el-button @click="userIdFilter = 0; load()">全部</el-button>
+      <el-button @click="keywordFilter = ''; load()">全部</el-button>
     </div>
 
     <div class="table-wrap">
@@ -60,7 +67,7 @@ import { useAuthStore } from '@/stores/auth'
 const auth = useAuthStore()
 const loading = ref(false)
 const list = ref<Ledger[]>([])
-const userIdFilter = ref(0)
+const keywordFilter = ref('')
 const page = ref(1)
 const pageSize = 10
 const pagedList = computed(() =>
@@ -76,7 +83,7 @@ async function load() {
   try {
     list.value = auth.isEndUser
       ? await ledgersApi.my()
-      : await ledgersApi.list(userIdFilter.value || undefined)
+      : await ledgersApi.list(keywordFilter.value || undefined)
     page.value = 1
   } catch (error) {
     ElMessage.error(errorText(error))

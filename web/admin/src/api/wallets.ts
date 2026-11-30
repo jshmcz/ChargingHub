@@ -12,7 +12,8 @@ export interface WalletOpPayload {
 }
 
 export const walletsApi = {
-  list: (userId?: number) => http.get<Wallet[]>('/wallets', { userId }),
+  /** keyword 按用户姓名或手机号模糊查询（权限范围由服务端控制） */
+  list: (keyword?: string) => http.get<Wallet[]>('/wallets', { keyword }),
   recharge: (body: WalletOpPayload) => http.post<Wallet>('/wallet/recharge', body),
   refund: (body: WalletOpPayload) => http.post<Wallet>('/wallet/refund', body),
   freeze: (userId: number, frozen: boolean) => http.post<Wallet>(`/wallet/${userId}/freeze`, { frozen }),
@@ -21,6 +22,7 @@ export const walletsApi = {
 }
 
 export const ledgersApi = {
-  list: (userId?: number) => http.get<Ledger[]>('/ledgers', { userId }),
+  /** keyword 按用户姓名或手机号模糊查询（权限范围由服务端控制） */
+  list: (keyword?: string) => http.get<Ledger[]>('/ledgers', { keyword }),
   my: () => http.get<Ledger[]>('/my/ledgers'),
 }

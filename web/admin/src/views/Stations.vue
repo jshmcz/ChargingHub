@@ -5,6 +5,20 @@
       <el-button v-if="auth.isStaff" type="primary" @click="openCreate">新建场站</el-button>
     </div>
 
+    <div class="table-toolbar">
+      <span class="text-muted">按场站筛选</span>
+      <el-input
+        v-model="keywordFilter"
+        placeholder="输入场站名称 / 地址 / 地区 / 租户模糊查询"
+        clearable
+        style="width: 320px"
+        @keyup.enter="load"
+        @clear="load"
+      />
+      <el-button @click="load">查询</el-button>
+      <el-button @click="keywordFilter = ''; load()">全部</el-button>
+    </div>
+
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="1100">
         <el-table-column v-if="auth.isSuper" prop="tenantName" label="所属租户" min-width="140" />
@@ -130,6 +144,7 @@ const loading = ref(false)
 const list = ref<Station[]>([])
 const tenants = ref<{ id: number; name: string }[]>([])
 const areaOptions = ref<AreaNode[]>([])
+const keywordFilter = ref('')
 const page = ref(1)
 const pageSize = 10
 const pagedList = computed(() =>
@@ -143,7 +158,7 @@ function errorText(error: unknown): string {
 async function load() {
   loading.value = true
   try {
-    list.value = await stationsApi.list()
+    list.value = await stationsApi.list(keywordFilter.value || undefined)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {

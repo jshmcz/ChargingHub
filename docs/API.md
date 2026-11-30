@@ -47,11 +47,13 @@
 
 场站 / 桩 / 枪：
 
+- `GET /api/stations?keyword=`；keyword 按场站名称、地址、地区、所属租户名模糊过滤（权限范围不变）。
 - `GET|POST /api/stations`；POST body：
   `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150}`
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
 - `PUT /api/stations/{id}`（同上字段）
-- `GET|POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
+- `GET /api/piles?keyword=`；keyword 按桩编号、所属场站名、所属租户名模糊过滤。
+- `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 16 位 = 场站 `areaCode`(6) + 全局流水(10，补 0)；枪编号 18 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
   - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,secret,gunCount,gunCodes[],qrTokens[]}`。
 - `PUT /api/piles/{id}` body `{status? ,notifyEnabled?}` → 可单独改状态或邮件通知开关
@@ -61,34 +63,35 @@
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
-- `GET /api/wallets?userId=` → 钱包列表（含 `balanceCents`、`name`、`phone`、`tenantName`）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
-- `GET /api/ledgers?userId=` → 流水列表，范围同上；返回 `kind`/`type`（充值 recharge、退款 refund、充电消费 consume/settle）、`bizNo`、`name`、`phone`。
+- `GET /api/wallets?keyword=` → 钱包列表（含 `balanceCents`、`name`、`phone`、`tenantName`）。keyword 按用户姓名或手机号模糊过滤（兼容 `userId` 精确过滤）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
+- `GET /api/ledgers?keyword=` → 流水列表，范围与过滤同上；返回 `kind`/`type`（充值 recharge、退款 refund、充电消费 consume/settle）、`bizNo`、`name`、`phone`。
 - `POST /api/wallet/recharge` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（仅 `super`/`tenant_admin`，目标用户必须是对应租户的 `user` 角色）
 - `POST /api/wallet/refund` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（同上）
   - 校验：余额足够；该用户在该租户下无 `charging`/`pending_settle` 订单；无 `pending`/`active` 预约单。已结算历史订单不拦截。
 
 预约与订单：
 
-- `GET /api/reservations?userId=` → 预约列表；返回 `gunCode`（18 位枪编号）、`stationName`、`name`、`phone`。租户管理员可查看并取消本租户全部预约。
+- `GET /api/reservations?keyword=` → 预约列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `gunCode`（18 位枪编号）、`stationName`、`name`、`phone`。租户管理员可查看并取消本租户全部预约。
 - `POST /api/reservations` body `{stationId,gunId}`
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?userId=` → 订单列表；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`。
+- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
 
 - `GET|PUT /api/smtp?tenantId=` body `{host,port,username,password,from,encryption:"none|ssl|starttls",enabled}`
+  - 前端以「发件邮箱 + 邮箱密码/授权码」为主入口：输入发件邮箱后按域名自动推断 `host`/`port`/`encryption`（QQ→smtp.qq.com:465 ssl、163→smtp.163.com:465 ssl、Gmail→smtp.gmail.com:465 ssl 等），`username`/`from` 默认等于发件邮箱；高级设置可手动覆盖。
   - 租户管理员只能读写本租户配置；平台超管必须通过 `tenantId` 指定目标租户，不能写 `tenant_id=0`。
   - 配置只用于该租户的订单/预约/充电通知；发送前校验收件用户也属于同一租户。
   - 桩级开关：`piles.notifyEnabled`（新建桩可设，后续可改）。充电类通知（预约/启动/结算/预警/停充）携带枪 ID，发送时若所属桩关闭通知则跳过发信，记录状态为 `pile_disabled`；钱包充值/退款通知不受桩开关影响。
-- `GET /api/notifications?userId=` → 发送记录；返回 `event`、`subject`、`body`、`name`、`phone`、`gunCode`、`status`。
+- `GET /api/notifications?keyword=` → 发送记录；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `event`、`subject`、`body`、`name`、`phone`、`gunCode`、`status`。
 
 ## 用户端
 
 - `GET /api/stations` → 本租户场站（含枪状态）
-- `GET /api/my/wallet`（当前租户），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`），`GET /api/my/ledgers`（当前租户）
+- `GET /api/my/wallet`（当前租户），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`、`name`、`phone`），`GET /api/my/ledgers`（当前租户）
 - `GET /api/my/orders`，`GET /api/my/reservations`（与 `/api/orders`、`/api/reservations` 等价，自动按当前用户过滤）
 - `GET /api/gun/by-token?token=` → 扫码后按枪令牌定位枪，返回枪编号/场站/状态/当前钱包余额（自动锁定本租户）
 - `POST /api/reservations` body `{stationId,gunId}`（同管理员接口，自动绑定当前用户）→ `{id,startAt,status}`

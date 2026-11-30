@@ -6,11 +6,22 @@
     </div>
 
     <div class="table-toolbar">
+      <span class="text-muted">按桩筛选</span>
+      <el-input
+        v-model="keywordFilter"
+        placeholder="输入桩编号 / 场站名 / 租户模糊查询"
+        clearable
+        style="width: 300px"
+        @keyup.enter="load"
+        @clear="load"
+      />
       <span class="text-muted">按场站筛选</span>
-      <el-select v-model="filterStationId" style="width: 220px">
+      <el-select v-model="filterStationId" style="width: 200px">
         <el-option label="全部场站" :value="0" />
         <el-option v-for="station in stations" :key="station.id" :label="station.name" :value="station.id" />
       </el-select>
+      <el-button @click="load">查询</el-button>
+      <el-button @click="keywordFilter = ''; filterStationId = 0; load()">全部</el-button>
     </div>
 
     <div class="table-wrap">
@@ -142,6 +153,7 @@ const auth = useAuthStore()
 const loading = ref(false)
 const stations = ref<Station[]>([])
 const piles = ref<Pile[]>([])
+const keywordFilter = ref('')
 const filterStationId = ref(0)
 const page = ref(1)
 const pageSize = 10
@@ -154,7 +166,10 @@ function errorText(error: unknown): string {
 async function load() {
   loading.value = true
   try {
-    const [stationList, pileList] = await Promise.all([stationsApi.list(), pilesApi.list()])
+    const [stationList, pileList] = await Promise.all([
+      stationsApi.list(),
+      pilesApi.list(keywordFilter.value || undefined),
+    ])
     stations.value = stationList
     piles.value = pileList
   } catch (error) {

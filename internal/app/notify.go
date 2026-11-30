@@ -112,6 +112,7 @@ func (a *App) putSMTP(w http.ResponseWriter, r *http.Request) {
 func (a *App) listNotifications(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT n.id,n.event,n.subject,n.body,n.status,n.error,n.created_at,n.sent_at,u.phone,COALESCE(u.name,''),COALESCE(g.gun_code,'')
 		FROM notifications n LEFT JOIN users u ON u.id=n.user_id LEFT JOIN guns g ON g.id=n.gun_id WHERE 1=1`
 	args := []any{}
@@ -125,6 +126,10 @@ func (a *App) listNotifications(w http.ResponseWriter, r *http.Request) {
 	} else if userID > 0 {
 		query += ` AND n.user_id=?`
 		args = append(args, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY n.id DESC LIMIT 300`
 	rows, err := a.DB.Query(query, args...)

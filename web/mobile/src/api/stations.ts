@@ -2,9 +2,9 @@ import { get, post, put } from './request'
 import type { Gun, Pile, PilePayload, Station, StationPayload } from './types'
 
 export const stationApi = {
-  /** 用户端 / 管理端共用，返回本租户场站（含枪状态） */
-  list(): Promise<Station[]> {
-    return get<Station[]>('/stations')
+  /** 用户端 / 管理端共用，返回本租户场站（含枪状态）。keyword 按名称/地址/地区/租户模糊查询 */
+  list(keyword?: string): Promise<Station[]> {
+    return get<Station[]>('/stations', { keyword })
   },
 
   guns(stationId: string): Promise<Gun[]> {
@@ -19,8 +19,9 @@ export const stationApi = {
     return put<Station>(`/stations/${id}`, payload)
   },
 
-  piles(): Promise<Pile[]> {
-    return get<Pile[]>('/piles')
+  /** keyword 按桩编号 / 场站 / 租户模糊查询 */
+  piles(keyword?: string): Promise<Pile[]> {
+    return get<Pile[]>('/piles', { keyword })
   },
 
   createPile(payload: PilePayload): Promise<Pile> {

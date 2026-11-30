@@ -38,6 +38,7 @@ func (a *App) walletID(tenantID, tuID int64) (int64, int64, error) {
 func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,u.id,u.phone,u.name,COALESCE(t.name,'')
 		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN tenants t ON t.id=w.tenant_id WHERE 1=1`
@@ -53,6 +54,10 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	if userID > 0 {
 		query += ` AND u.id=?`
 		args = append(args, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY w.id DESC`
 	rows, err := a.DB.Query(query, args...)
@@ -78,6 +83,7 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,u.phone,u.name,u.id
 		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id WHERE 1=1`
 	args := []any{}
@@ -92,6 +98,10 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	if userID > 0 {
 		query += ` AND u.id=?`
 		args = append(args, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY l.id DESC LIMIT 500`
 	rows, err := a.DB.Query(query, args...)
@@ -129,8 +139,8 @@ func (a *App) myWallet(w http.ResponseWriter, r *http.Request) {
 // myWallets 返回当前用户在所有租户下的钱包余额，仅包含本人钱包。
 func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	rows, err := a.DB.Query(`SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,COALESCE(t.name,'')
-		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id
+	rows, err := a.DB.Query(`SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,COALESCE(t.name,''),COALESCE(u.name,''),COALESCE(u.phone,'')
+		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN tenants t ON t.id=w.tenant_id
 		WHERE tu.user_id=? AND tu.status='active' ORDER BY w.tenant_id`, s.UserID)
 	if err != nil {
@@ -141,13 +151,14 @@ func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, tenantID, tuID, balance int64
-		var status, tenantName string
-		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &tenantName); err != nil {
+		var status, tenantName, name, phone string
+		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &tenantName, &name, &phone); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "tenantId": tenantID, "tenantUserId": tuID,
-			"userId": s.UserID, "balanceCents": balance, "status": status, "tenantName": tenantName})
+			"userId": s.UserID, "balanceCents": balance, "status": status, "tenantName": tenantName,
+			"name": name, "phone": phone})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

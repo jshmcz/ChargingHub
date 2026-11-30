@@ -15,7 +15,8 @@ export interface StationInput {
 }
 
 export const stationsApi = {
-  list: () => http.get<Station[]>('/stations'),
+  /** keyword 按场站名称、地址、区域或所属租户模糊查询 */
+  list: (keyword?: string) => http.get<Station[]>('/stations', { keyword }),
   create: (body: StationInput) => http.post<Station>('/stations', body),
   update: (id: number, body: StationInput) => http.put<Station>(`/stations/${id}`, body),
 }

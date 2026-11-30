@@ -85,6 +85,8 @@ export interface Wallet {
   userId?: string
   tenantId?: string
   tenantName?: string
+  name?: string
+  phone?: string
   balanceCents: number
   status?: string
   frozen?: boolean

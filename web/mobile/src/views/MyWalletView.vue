@@ -44,6 +44,7 @@ onMounted(load)
     <div v-for="item in wallets" :key="item.id" class="balance-card">
       <div class="muted">{{ item.tenantName || '默认租户' }} · 钱包余额（元）</div>
       <div class="balance-amount">¥{{ formatCents(item.balanceCents) }}</div>
+      <div v-if="item.name || item.phone" class="balance-user">{{ item.name || '' }} {{ item.phone || '' }}</div>
       <div class="balance-foot">
         <span v-if="item.status === 'frozen'" class="frozen">账户已冻结，请联系管理员</span>
         <span v-else>充电启动与预约将校验该余额</span>
@@ -101,6 +102,12 @@ onMounted(load)
   font-size: 34px;
   font-weight: 600;
   line-height: 1.2;
+}
+
+.balance-user {
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.92);
 }
 
 .balance-foot {

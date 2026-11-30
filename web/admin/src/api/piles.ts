@@ -13,7 +13,8 @@ export interface PileResult extends Pile {
 }
 
 export const pilesApi = {
-  list: () => http.get<Pile[]>('/piles'),
+  /** keyword 按桩编号、所属场站或所属租户模糊查询 */
+  list: (keyword?: string) => http.get<Pile[]>('/piles', { keyword }),
   create: (body: PileInput) => http.post<PileResult>('/piles', body),
   updateStatus: (id: number, status: PileStatus) => http.put<Pile>(`/piles/${id}`, { status }),
   updateNotify: (id: number, notifyEnabled: boolean) => http.put<Pile>(`/piles/${id}`, { notifyEnabled }),

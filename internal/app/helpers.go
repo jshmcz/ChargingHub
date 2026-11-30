@@ -169,6 +169,23 @@ func scopeTenant(r *http.Request, requested int64) (int64, error) {
 	return requested, nil
 }
 
+// keywordClause 生成用户姓名/手机号等字段的模糊匹配条件。
+// cols 为已带表别名的列名或表达式，例如 u.name、COALESCE(t.name,'')。
+func keywordClause(keyword string, cols ...string) (string, []any) {
+	kw := strings.TrimSpace(keyword)
+	if kw == "" || len(cols) == 0 {
+		return "", nil
+	}
+	parts := make([]string, 0, len(cols))
+	args := make([]any, 0, len(cols))
+	like := "%" + kw + "%"
+	for _, col := range cols {
+		parts = append(parts, col+` LIKE ?`)
+		args = append(args, like)
+	}
+	return ` AND (` + strings.Join(parts, ` OR `) + `)`, args
+}
+
 func pathID(r *http.Request, name string) (int64, error) {
 	v := r.PathValue(name)
 	id, err := strconv.ParseInt(v, 10, 64)

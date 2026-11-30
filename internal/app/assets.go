@@ -74,13 +74,18 @@ func (a *App) getStation(id, tenantID int64) (Station, error) {
 
 func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT st.id,st.tenant_id,st.name,st.address,st.area_code,st.area_name,st.default_start_time,st.start_threshold_cents,st.stop_threshold_cents,
 		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.status,COALESCE(t.name,'')
-		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id`
+		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
-		query += ` WHERE st.tenant_id=?`
+		query += ` AND st.tenant_id=?`
 		args = append(args, s.TenantID)
+	}
+	if clause, kargs := keywordClause(keyword, "st.name", "st.address", "st.area_name", "COALESCE(t.name,'')"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY st.id DESC`
 	rows, err := a.DB.Query(query, args...)
@@ -188,14 +193,19 @@ type pileReq struct {
 
 func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
+	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.notify_enabled,p.last_seen_at,COALESCE(s.name,''),
 		COALESCE(t.name,''),p.tenant_id,
 		(SELECT COUNT(*) FROM guns g WHERE g.pile_id=p.id) FROM piles p
-		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id`
+		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
-		query += ` WHERE p.tenant_id=?`
+		query += ` AND p.tenant_id=?`
 		args = append(args, s.TenantID)
+	}
+	if clause, kargs := keywordClause(keyword, "p.device_no", "COALESCE(s.name,'')", "COALESCE(t.name,'')"); clause != "" {
+		query += clause
+		args = append(args, kargs...)
 	}
 	query += ` ORDER BY p.id DESC`
 	rows, err := a.DB.Query(query, args...)
