@@ -146,17 +146,25 @@ function validateTariffCoverage(): boolean {
     if (!m) return -1
     const h = Number(m[1])
     const min = Number(m[2])
-    if (h < 0 || h > 23 || min < 0 || min > 59) return -1
+    if (min < 0 || min > 59) return -1
+    if (h === 24 && min === 0) return 1440 // 24:00 表示当天结束
+    if (h < 0 || h > 23) return -1
     return h * 60 + min
   }
   const covered = new Array<boolean>(1440).fill(false)
   for (const p of stationForm.periods) {
     const start = hhmm(p.start)
-    const end = hhmm(p.end)
-    if (start < 0 || end < 0) {
-      showToast(`时段 ${p.start || '?'} - ${p.end || '?'} 的时间格式应为 HH:MM`)
+    const endRaw = hhmm(p.end)
+    if (start < 0 || endRaw < 0) {
+      showToast(`时段 ${p.start || '?'} - ${p.end || '?'} 的时间格式应为 HH:MM（结束可为 24:00）`)
       return false
     }
+    if (start >= 1440) {
+      showToast('时段开始时间不能为 24:00')
+      return false
+    }
+    // 结束为 XX:59 时视为覆盖到该分钟结束（+1 分钟），兼容 06:59/07:00 这种相邻写法
+    const end = endRaw >= 0 && endRaw % 60 === 59 ? endRaw + 1 : endRaw
     if (Number(p.priceYuan) <= 0) {
       showToast('每个时段的电价必须大于 0')
       return false

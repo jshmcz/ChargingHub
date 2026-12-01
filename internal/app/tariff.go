@@ -38,6 +38,7 @@ type ChargeSegment struct {
 }
 
 // parseHHMM 把 "HH:MM" 转成当天分钟数；解析失败返回 -1。
+// 允许 "24:00" 表示当天结束（=1440 分钟），方便配置 22:00-24:00 这类时段。
 func parseHHMM(s string) int {
 	s = strings.TrimSpace(s)
 	if len(s) != 5 || s[2] != ':' {
@@ -45,16 +46,33 @@ func parseHHMM(s string) int {
 	}
 	h, err1 := strconv.Atoi(s[0:2])
 	m, err2 := strconv.Atoi(s[3:5])
-	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+	if err1 != nil || err2 != nil || m < 0 || m > 59 {
+		return -1
+	}
+	if h == 24 && m == 0 {
+		return 1440 // 当天结束，等价于次日 00:00
+	}
+	if h < 0 || h > 23 {
 		return -1
 	}
 	return h*60 + m
 }
 
+// endBound 把结束时刻转成"排他上界"分钟数。
+// 结束时间为 XX:59 时视为覆盖到该分钟结束（+1 分钟），兼容
+// "06:59 结束、07:00 开始下一段"和"22:00-24:00"两种常见写法。
+func endBound(s string) int {
+	m := parseHHMM(s)
+	if m >= 0 && m%60 == 59 {
+		return m + 1
+	}
+	return m
+}
+
 // inPeriod 判断某个时间点（分钟数）是否落在时段内，支持跨天时段（如 22:00-06:00）。
 func inPeriod(atMin int, p TariffPeriod) bool {
 	start := parseHHMM(p.Start)
-	end := parseHHMM(p.End)
+	end := endBound(p.End)
 	if start < 0 || end < 0 {
 		return false
 	}

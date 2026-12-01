@@ -8,7 +8,7 @@ import (
 )
 
 func TestParseHHMM(t *testing.T) {
-	cases := map[string]int{"00:00": 0, "08:30": 510, "23:59": 1439, "bad": -1, "25:00": -1}
+	cases := map[string]int{"00:00": 0, "08:30": 510, "23:59": 1439, "24:00": 1440, "bad": -1, "24:01": -1, "25:00": -1}
 	for in, want := range cases {
 		if got := parseHHMM(in); got != want {
 			t.Errorf("parseHHMM(%q)=%d want %d", in, got, want)
@@ -24,6 +24,35 @@ func TestInPeriodCrossDay(t *testing.T) {
 	peak := TariffPeriod{Name: "峰", Start: "08:00", End: "22:00"}
 	if !inPeriod(8*60, peak) || inPeriod(7*60, peak) || inPeriod(22*60, peak) {
 		t.Errorf("normal period match wrong")
+	}
+	// 24:00 作为结束：22:00-24:00 应覆盖 22:00~23:59，不覆盖 00:00
+	toMidnight := TariffPeriod{Name: "峰", Start: "22:00", End: "24:00"}
+	if !inPeriod(22*60, toMidnight) || !inPeriod(23*60+59, toMidnight) || inPeriod(0, toMidnight) {
+		t.Errorf("24:00 end period match wrong")
+	}
+	// 00:00-24:00 表示全天
+	wholeDay := TariffPeriod{Name: "平", Start: "00:00", End: "24:00"}
+	if !inPeriod(0, wholeDay) || !inPeriod(23*60+59, wholeDay) {
+		t.Errorf("00:00-24:00 should cover whole day")
+	}
+	// XX:59 结束应覆盖到该分钟结束（06:59 结束含 06:59 这一分钟）
+	to0659 := TariffPeriod{Name: "谷", Start: "00:00", End: "06:59"}
+	if !inPeriod(6*60+59, to0659) {
+		t.Errorf("XX:59 end should include that minute")
+	}
+}
+
+func TestValidatePeriodsXx59(t *testing.T) {
+	// 模拟常见的 5 段 XX:59 写法，应完整覆盖全天、无重叠无空隙
+	periods := []tariffPeriodReq{
+		{Name: "谷", Start: "00:00", End: "06:59", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 1},
+		{Name: "峰", Start: "07:00", End: "10:59", PriceCentsPerKWh: 58, ServiceCentsPerKWh: 1},
+		{Name: "谷", Start: "11:00", End: "12:59", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 1},
+		{Name: "峰", Start: "13:00", End: "21:59", PriceCentsPerKWh: 58, ServiceCentsPerKWh: 1},
+		{Name: "谷", Start: "22:00", End: "23:59", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 1},
+	}
+	if err := validatePeriods(periods); err != nil {
+		t.Errorf("XX:59 periods should be valid, got: %v", err)
 	}
 }
 

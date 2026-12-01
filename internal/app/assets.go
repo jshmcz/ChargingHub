@@ -90,9 +90,12 @@ func validatePeriods(periods []tariffPeriodReq) error {
 	// 用 1440 个布尔位标记覆盖情况。
 	covered := make([]bool, 1440)
 	for _, p := range periods {
-		start, end := parseHHMM(p.Start), parseHHMM(p.End)
-		if start < 0 || end < 0 {
-			return fail(400, "时段时间格式必须为 HH:MM")
+		start, end := parseHHMM(p.Start), endBound(p.End)
+		if start < 0 || parseHHMM(p.End) < 0 {
+			return fail(400, "时段时间格式必须为 HH:MM（结束可为 24:00）")
+		}
+		if start >= 1440 {
+			return fail(400, "时段开始时间不能为 24:00")
 		}
 		if p.PriceCentsPerKWh <= 0 {
 			return fail(400, "时段电价必须大于 0")
