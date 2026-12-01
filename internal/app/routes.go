@@ -97,9 +97,9 @@ func (a *App) static() http.HandlerFunc {
 				sub = "/"
 			}
 			if fileExists(a.Cfg.MobileDir, sub) {
-				rr := r.Clone(r.Context())
-				rr.URL.Path = sub
-				mobileFiles.ServeHTTP(w, rr)
+				// mobileFiles 已用 http.StripPrefix("/m", ...) 去掉前缀，
+				// 直接传原始请求即可；若再把 URL.Path 设为 sub 会造成重复去前缀 → 404。
+				mobileFiles.ServeHTTP(w, r)
 				return
 			}
 			if strings.Contains(filepath.Base(sub), ".") {
