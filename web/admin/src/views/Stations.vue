@@ -20,27 +20,28 @@
     </div>
 
     <div class="table-wrap">
-      <el-table :data="pagedList" border v-loading="loading" min-width="1100">
-        <el-table-column v-if="auth.isSuper" prop="tenantName" label="所属租户" min-width="140" />
-        <el-table-column prop="name" label="名称" min-width="140" />
-        <el-table-column label="所在地区" min-width="140">
+      <el-table :data="pagedList" border v-loading="loading" min-width="1200">
+        <el-table-column v-if="auth.isSuper" prop="tenantName" label="所属租户" min-width="130" />
+        <el-table-column prop="name" label="名称" min-width="130" />
+        <el-table-column label="所在地区" min-width="130">
           <template #default="{ row }">{{ row.areaName || '-' }}</template>
         </el-table-column>
-        <el-table-column prop="address" label="地址" min-width="180" />
-        <el-table-column prop="defaultStartTime" label="默认启动" width="110" />
-        <el-table-column label="启动门槛" width="120">
-          <template #default="{ row }">{{ formatCents(row.startThresholdCents) }}</template>
+        <el-table-column prop="address" label="地址" min-width="160" />
+        <el-table-column label="计费模式" width="100">
+          <template #default="{ row }">
+            <el-tag :type="row.tariffMode === 'tou' ? 'warning' : 'info'" size="small">
+              {{ row.tariffMode === 'tou' ? '分时' : '单一' }}
+            </el-tag>
+          </template>
         </el-table-column>
-        <el-table-column label="断电门槛" width="120">
-          <template #default="{ row }">{{ formatCents(row.stopThresholdCents) }}</template>
+        <el-table-column label="电费(元/度)" width="110">
+          <template #default="{ row }">{{ centsToYuan(row.priceCentsPerKwh).toFixed(2) }}</template>
         </el-table-column>
-        <el-table-column label="预警门槛" width="120">
-          <template #default="{ row }">{{ formatCents(row.warnThresholdCents) }}</template>
+        <el-table-column label="服务费(元/度)" width="120">
+          <template #default="{ row }">{{ centsToYuan(row.serviceFeeCentsPerKwh).toFixed(2) }}</template>
         </el-table-column>
-        <el-table-column label="结算超时(h)" width="120">
-          <template #default="{ row }">{{ row.settlementTimeoutHours }}</template>
-        </el-table-column>
-        <el-table-column v-if="auth.isStaff" label="操作" width="120" fixed="right">
+        <el-table-column prop="defaultStartTime" label="默认启动" width="100" />
+        <el-table-column v-if="auth.isStaff" label="操作" width="100" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
           </template>
@@ -58,7 +59,7 @@
       />
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editing ? '编辑场站' : '新建场站'" width="620px">
+    <el-dialog v-model="dialogVisible" :title="editing ? '编辑场站' : '新建场站'" width="720px">
       <el-form ref="formRef" :model="form" :rules="rules" label-width="120px">
         <el-row :gutter="16">
           <el-col v-if="auth.isSuper && !editing" :xs="24" :sm="12">
@@ -103,20 +104,81 @@
           </el-col>
           <el-col :xs="24" :sm="12">
             <el-form-item label="启动门槛(元)">
-              <el-input-number v-model="form.startYuan" :min="0" :precision="2" />
+              <el-input-number v-model="form.startYuan" :min="0" :precision="2" style="width: 100%" />
             </el-form-item>
           </el-col>
           <el-col :xs="24" :sm="12">
             <el-form-item label="断电门槛(元)">
-              <el-input-number v-model="form.stopYuan" :min="0" :precision="2" />
+              <el-input-number v-model="form.stopYuan" :min="0" :precision="2" style="width: 100%" />
             </el-form-item>
           </el-col>
           <el-col :xs="24" :sm="12">
             <el-form-item label="预警门槛(元)">
-              <el-input-number v-model="form.warnYuan" :min="0" :precision="2" />
+              <el-input-number v-model="form.warnYuan" :min="0" :precision="2" style="width: 100%" />
             </el-form-item>
           </el-col>
         </el-row>
+
+        <el-divider content-position="left">充电资费</el-divider>
+        <el-row :gutter="16">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="计费模式">
+              <el-radio-group v-model="form.tariffMode">
+                <el-radio-button value="flat">单一电价</el-radio-button>
+                <el-radio-button value="tou">分时电价</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="16">
+          <el-col :xs="24" :sm="12">
+            <el-form-item :label="form.tariffMode === 'tou' ? '默认电价(元/度)' : '电价(元/度)'">
+              <el-input-number v-model="form.priceYuan" :min="0" :precision="2" :step="0.1" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item :label="form.tariffMode === 'tou' ? '默认服务费(元/度)' : '服务费(元/度)'">
+              <el-input-number v-model="form.serviceYuan" :min="0" :precision="2" :step="0.1" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <template v-if="form.tariffMode === 'tou'">
+          <div class="tariff-hint">
+            分时模式按各时段电价分别计费；时间必须覆盖全天 24 小时、不可重叠或留空。默认电价用于极少数无轨迹的兜底。
+          </div>
+          <el-table :data="form.periods" border size="small" min-width="600">
+            <el-table-column label="时段名称" min-width="110">
+              <template #default="{ row }">
+                <el-select v-model="row.name" placeholder="选择" style="width: 100%">
+                  <el-option label="峰" value="峰" />
+                  <el-option label="平" value="平" />
+                  <el-option label="谷" value="谷" />
+                  <el-option label="尖" value="尖" />
+                </el-select>
+              </template>
+            </el-table-column>
+            <el-table-column label="开始" width="110">
+              <template #default="{ row }"><el-input v-model="row.start" placeholder="08:00" /></template>
+            </el-table-column>
+            <el-table-column label="结束" width="110">
+              <template #default="{ row }"><el-input v-model="row.end" placeholder="22:00" /></template>
+            </el-table-column>
+            <el-table-column label="电费(元/度)" width="130">
+              <template #default="{ row }"><el-input-number v-model="row.priceYuan" :min="0" :precision="2" :controls="false" style="width: 100%" /></template>
+            </el-table-column>
+            <el-table-column label="服务费(元/度)" width="135">
+              <template #default="{ row }"><el-input-number v-model="row.serviceYuan" :min="0" :precision="2" :controls="false" style="width: 100%" /></template>
+            </el-table-column>
+            <el-table-column label="操作" width="70" fixed="right">
+              <template #default="{ $index }">
+                <el-button link type="danger" @click="removePeriod($index)">删除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-button size="small" style="margin-top: 10px" @click="addPeriod">+ 添加时段</el-button>
+          <div v-if="tariffError" class="tariff-error">{{ tariffError }}</div>
+        </template>
       </el-form>
       <template #footer>
         <div class="dialog-footer">
@@ -133,12 +195,13 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { stationsApi } from '@/api/stations'
 import { tenantsApi } from '@/api/tenants'
-import type { StationInput } from '@/api/stations'
+import type { StationInput, TariffPeriodInput } from '@/api/stations'
 import type { Station } from '@/api/types'
 import { centsToYuan, formatCents, yuanToCents } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 
 interface AreaNode { value: string; label: string; children?: AreaNode[] }
+interface PeriodForm { name: string; start: string; end: string; priceYuan: number; serviceYuan: number }
 const auth = useAuthStore()
 const loading = ref(false)
 const list = ref<Station[]>([])
@@ -187,7 +250,6 @@ function resolveArea(codes: string[]): { code: string; name: string } {
   return { code: codes[codes.length - 1], name: labels.join(' / ') }
 }
 
-// 根据末级区划码反查完整级联路径（省/市/区）
 function areaCodesFromCode(code: string): string[] {
   if (!code) return []
   const path: string[] = []
@@ -207,6 +269,11 @@ const dialogVisible = ref(false)
 const editing = ref<Station | null>(null)
 const saving = ref(false)
 const formRef = ref<FormInstance>()
+const tariffError = ref('')
+const defaultPeriods = (): PeriodForm[] => [
+  { name: '峰', start: '08:00', end: '22:00', priceYuan: 1.5, serviceYuan: 0.5 },
+  { name: '谷', start: '22:00', end: '08:00', priceYuan: 0.8, serviceYuan: 0.5 },
+]
 const form = reactive({
   tenantId: 0,
   name: '',
@@ -217,6 +284,10 @@ const form = reactive({
   startYuan: 50,
   stopYuan: 20,
   warnYuan: 30,
+  tariffMode: 'flat' as 'flat' | 'tou',
+  priceYuan: 1.5,
+  serviceYuan: 0,
+  periods: [] as PeriodForm[],
 })
 
 const rules: FormRules = {
@@ -227,34 +298,82 @@ const rules: FormRules = {
   defaultStartTime: [{ required: true, message: '请输入默认启动时刻', trigger: 'blur' }],
 }
 
+function addPeriod() {
+  form.periods.push({ name: '平', start: '', end: '', priceYuan: 1, serviceYuan: 0 })
+}
+function removePeriod(i: number) {
+  form.periods.splice(i, 1)
+}
+
+// 前端校验分时段必须严格覆盖全天 24 小时、无重叠无空隙。
+function validateTariffCoverage(): boolean {
+  const hhmm = (s: string): number => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim())
+    if (!m) return -1
+    const h = Number(m[1]), min = Number(m[2])
+    if (h < 0 || h > 23 || min < 0 || min > 59) return -1
+    return h * 60 + min
+  }
+  const covered = new Array<boolean>(1440).fill(false)
+  for (const p of form.periods) {
+    const start = hhmm(p.start), end = hhmm(p.end)
+    if (start < 0 || end < 0) { tariffError.value = `时段 ${p.start || '?'} - ${p.end || '?'} 的时间格式应为 HH:MM`; return false }
+    if (p.priceYuan <= 0) { tariffError.value = '每个时段的电价必须大于 0'; return false }
+    let e = end
+    if (e <= start) e += 1440
+    for (let m = start; m < e; m++) {
+      const idx = m >= 1440 ? m - 1440 : m
+      if (covered[idx]) { tariffError.value = '时段之间存在重叠，请检查'; return false }
+      covered[idx] = true
+    }
+  }
+  if (!covered.every(Boolean)) { tariffError.value = '分时段必须覆盖全天 24 小时，存在未覆盖的时间段'; return false }
+  tariffError.value = ''
+  return true
+}
+
 function openCreate() {
   editing.value = null
+  tariffError.value = ''
   Object.assign(form, {
     tenantId: tenants.value[0]?.id || 0,
-    name: '',
-    address: '',
-    areaCodes: [],
-    defaultStartTime: '22:00',
-    settlementTimeoutHours: 24,
-    startYuan: 50,
-    stopYuan: 20,
-    warnYuan: 30,
+    name: '', address: '', areaCodes: [], defaultStartTime: '22:00',
+    settlementTimeoutHours: 24, startYuan: 50, stopYuan: 20, warnYuan: 30,
+    tariffMode: 'flat', priceYuan: 1.5, serviceYuan: 0,
+    periods: defaultPeriods(),
   })
   dialogVisible.value = true
 }
 
-function openEdit(row: Station) {
+async function openEdit(row: Station) {
   editing.value = row
+  tariffError.value = ''
   Object.assign(form, {
-    name: row.name,
-    address: row.address,
+    name: row.name, address: row.address,
     areaCodes: areaCodesFromCode(row.areaCode || ''),
     defaultStartTime: row.defaultStartTime,
     settlementTimeoutHours: row.settlementTimeoutHours,
     startYuan: centsToYuan(row.startThresholdCents),
     stopYuan: centsToYuan(row.stopThresholdCents),
     warnYuan: centsToYuan(row.warnThresholdCents),
+    tariffMode: row.tariffMode === 'tou' ? 'tou' : 'flat',
+    priceYuan: centsToYuan(row.priceCentsPerKwh ?? 150),
+    serviceYuan: centsToYuan(row.serviceFeeCentsPerKwh ?? 0),
+    periods: defaultPeriods(),
   })
+  if (form.tariffMode === 'tou') {
+    try {
+      const cfg = await stationsApi.tariffs(row.id)
+      form.priceYuan = centsToYuan(cfg.priceCentsPerKwh)
+      form.serviceYuan = centsToYuan(cfg.serviceFeeCentsPerKwh)
+      form.periods = cfg.periods.map((p) => ({
+        name: p.name, start: p.start, end: p.end,
+        priceYuan: centsToYuan(p.priceCentsPerKwh), serviceYuan: centsToYuan(p.serviceCentsPerKwh),
+      }))
+    } catch (error) {
+      ElMessage.error(errorText(error))
+    }
+  }
   dialogVisible.value = true
 }
 
@@ -265,7 +384,14 @@ async function save() {
   } catch {
     return
   }
+  if (form.tariffMode === 'tou' && !validateTariffCoverage()) return
   const area = resolveArea(form.areaCodes)
+  const periods: TariffPeriodInput[] = form.tariffMode === 'tou'
+    ? form.periods.map((p) => ({
+        name: p.name, start: p.start, end: p.end,
+        priceCentsPerKwh: yuanToCents(p.priceYuan), serviceCentsPerKwh: yuanToCents(p.serviceYuan),
+      }))
+    : []
   const payload: StationInput = {
     tenantId: form.tenantId,
     name: form.name,
@@ -277,6 +403,10 @@ async function save() {
     startThresholdCents: yuanToCents(form.startYuan),
     stopThresholdCents: yuanToCents(form.stopYuan),
     warnThresholdCents: yuanToCents(form.warnYuan),
+    priceCentsPerKwh: yuanToCents(form.priceYuan),
+    serviceFeeCentsPerKwh: yuanToCents(form.serviceYuan),
+    tariffMode: form.tariffMode,
+    periods,
   }
   saving.value = true
   try {
@@ -295,3 +425,8 @@ async function save() {
   }
 }
 </script>
+
+<style scoped>
+.tariff-hint { font-size: 12px; color: #909399; margin: 4px 0 12px; line-height: 1.6; }
+.tariff-error { font-size: 12px; color: #f56c6c; margin-top: 8px; }
+</style>

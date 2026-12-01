@@ -1,5 +1,12 @@
 import { get, post, put } from './request'
-import type { Gun, Pile, PilePayload, Station, StationPayload } from './types'
+import type {
+  Gun,
+  Pile,
+  PilePayload,
+  Station,
+  StationPayload,
+  StationTariffs,
+} from './types'
 
 export const stationApi = {
   /** 用户端 / 管理端共用，返回本租户场站（含枪状态）。keyword 按名称/地址/地区/租户模糊查询 */
@@ -17,6 +24,11 @@ export const stationApi = {
 
   update(id: string, payload: StationPayload): Promise<Station> {
     return put<Station>(`/stations/${id}`, payload)
+  },
+
+  /** 读取场站资费配置（计费模式、默认单价、分时段），用于编辑回填 */
+  tariffs(id: string): Promise<StationTariffs> {
+    return get<StationTariffs>(`/stations/${id}/tariffs`)
   },
 
   /** keyword 按桩编号 / 场站 / 租户模糊查询 */

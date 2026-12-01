@@ -1,6 +1,14 @@
 import { http } from './request'
 import type { Station } from './types'
 
+export interface TariffPeriodInput {
+  name: string
+  start: string
+  end: string
+  priceCentsPerKwh: number
+  serviceCentsPerKwh: number
+}
+
 export interface StationInput {
   tenantId?: number
   name: string
@@ -12,6 +20,17 @@ export interface StationInput {
   stopThresholdCents: number
   warnThresholdCents: number
   settlementTimeoutHours: number
+  priceCentsPerKwh?: number
+  serviceFeeCentsPerKwh?: number
+  tariffMode?: 'flat' | 'tou'
+  periods?: TariffPeriodInput[]
+}
+
+export interface StationTariffs {
+  tariffMode: 'flat' | 'tou'
+  priceCentsPerKwh: number
+  serviceFeeCentsPerKwh: number
+  periods: (TariffPeriodInput & { id: number })[]
 }
 
 export const stationsApi = {
@@ -19,4 +38,5 @@ export const stationsApi = {
   list: (keyword?: string) => http.get<Station[]>('/stations', { keyword }),
   create: (body: StationInput) => http.post<Station>('/stations', body),
   update: (id: number, body: StationInput) => http.put<Station>(`/stations/${id}`, body),
+  tariffs: (id: number) => http.get<StationTariffs>(`/stations/${id}/tariffs`),
 }

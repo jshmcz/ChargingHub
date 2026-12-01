@@ -77,10 +77,24 @@ CREATE TABLE IF NOT EXISTS stations (
   warn_threshold_cents INTEGER NOT NULL DEFAULT 3000,
   settlement_timeout_hours INTEGER NOT NULL DEFAULT 24,
   price_cents_per_kwh INTEGER NOT NULL DEFAULT 150,
+  service_fee_cents_per_kwh INTEGER NOT NULL DEFAULT 0,
+  tariff_mode TEXT NOT NULL DEFAULT 'flat',
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stations_tenant ON stations(tenant_id);
+CREATE TABLE IF NOT EXISTS station_tariffs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  station_id INTEGER NOT NULL,
+  period_name TEXT NOT NULL DEFAULT '',
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  price_cents_per_kwh INTEGER NOT NULL DEFAULT 150,
+  service_fee_cents_per_kwh INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tariffs_station ON station_tariffs(station_id, id);
 CREATE TABLE IF NOT EXISTS piles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id INTEGER NOT NULL,
@@ -133,10 +147,20 @@ CREATE TABLE IF NOT EXISTS orders (
   settle_at TEXT NOT NULL DEFAULT '',
   energy_wh INTEGER NOT NULL DEFAULT 0,
   amount_cents INTEGER NOT NULL DEFAULT 0,
+  energy_fee_cents INTEGER NOT NULL DEFAULT 0,
+  service_fee_cents INTEGER NOT NULL DEFAULT 0,
+  tariff_detail TEXT NOT NULL DEFAULT '',
   last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, end_at);
+CREATE TABLE IF NOT EXISTS energy_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  cumulative_wh INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_order ON energy_snapshots(order_id, id);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
@@ -233,6 +257,11 @@ func migrateColumns(db *sql.DB) error {
 		{"device_commands", "gun_code", "TEXT NOT NULL DEFAULT ''"},
 		{"piles", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"notifications", "gun_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "service_fee_cents_per_kwh", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "tariff_mode", "TEXT NOT NULL DEFAULT 'flat'"},
+		{"orders", "energy_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "service_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "tariff_detail", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)

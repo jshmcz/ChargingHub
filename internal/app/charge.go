@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"time"
@@ -264,7 +265,8 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
-	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
+	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,o.energy_fee_cents,o.service_fee_cents,o.tariff_detail,
+		st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
 	args := []any{}
@@ -294,13 +296,20 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, userID int64
 		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode string
-		var energyWh, amount int64
-		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &stationName, &phone, &name, &userID, &gunCode); err != nil {
+		var energyWh, amount, energyFee, serviceFee int64
+		var tariffDetail string
+		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &energyFee, &serviceFee, &tariffDetail,
+			&stationName, &phone, &name, &userID, &gunCode); err != nil {
 			writeErr(w, err)
 			return
 		}
+		var detail any
+		if tariffDetail != "" {
+			_ = json.Unmarshal([]byte(tariffDetail), &detail)
+		}
 		out = append(out, map[string]any{"id": id, "status": status, "startAt": startAt, "endAt": endAt,
 			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh, "amountCents": amount,
+			"energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
 			"stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -333,14 +342,24 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) settleOrder(orderID int64) error {
-	var tenantID, tuID, stationID, energyWh, price, gunID int64
-	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,s.price_cents_per_kwh,o.gun_id
+	var tenantID, tuID, stationID, energyWh, gunID int64
+	var price, serviceFee int64
+	var mode string
+	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
+		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.tariff_mode
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &price, &gunID)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &mode)
 	if err != nil {
 		return err
 	}
-	amount := int64(float64(energyWh) / 1000.0 * float64(price))
+
+	bd, err := calcCharge(a.DB, orderID, stationID, energyWh, mode, price, serviceFee)
+	if err != nil {
+		return err
+	}
+	amount := bd.EnergyFeeCents + bd.ServiceFeeCents
+	detail := detailJSON(bd)
+
 	wid, balance, err := a.walletID(tenantID, tuID)
 	if err != nil {
 		return err
@@ -349,11 +368,12 @@ func (a *App) settleOrder(orderID int64) error {
 	bizNo := "CS" + strconv.FormatInt(orderID, 10)
 	var exists int64
 	if err = a.DB.QueryRow(`SELECT id FROM wallet_ledgers WHERE biz_no=?`, bizNo).Scan(&exists); err == nil {
-		_, _ = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,settle_at=? WHERE id=?`, amount, now(), orderID)
+		_, _ = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
+			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID)
 		return nil
 	}
 	_, err = a.DB.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算", 0, bizNo, now())
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算(电费"+moneyText(bd.EnergyFeeCents)+" 服务费"+moneyText(bd.ServiceFeeCents)+")", 0, bizNo, now())
 	if err != nil {
 		return err
 	}
@@ -361,11 +381,13 @@ func (a *App) settleOrder(orderID int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,settle_at=? WHERE id=?`, amount, now(), orderID)
+	_, err = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
+		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID)
 	if err == nil {
 		a.enqueueNotify(tenantID, a.userIDOfTenantUser(tuID), "settled", "充电已结算",
 			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，用电 "+strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64)+
-				" 度，金额 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
+				" 度，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
+				"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
 	}
 	return err
 }

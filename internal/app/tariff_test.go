@@ -1,0 +1,125 @@
+package app
+
+import (
+	"database/sql"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func TestParseHHMM(t *testing.T) {
+	cases := map[string]int{"00:00": 0, "08:30": 510, "23:59": 1439, "bad": -1, "25:00": -1}
+	for in, want := range cases {
+		if got := parseHHMM(in); got != want {
+			t.Errorf("parseHHMM(%q)=%d want %d", in, got, want)
+		}
+	}
+}
+
+func TestInPeriodCrossDay(t *testing.T) {
+	valley := TariffPeriod{Name: "谷", Start: "22:00", End: "06:00"}
+	if !inPeriod(22*60, valley) || !inPeriod(2*60, valley) || inPeriod(12*60, valley) {
+		t.Errorf("cross-day period match wrong")
+	}
+	peak := TariffPeriod{Name: "峰", Start: "08:00", End: "22:00"}
+	if !inPeriod(8*60, peak) || inPeriod(7*60, peak) || inPeriod(22*60, peak) {
+		t.Errorf("normal period match wrong")
+	}
+}
+
+func newTariffTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file::memory:?cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func TestCalcChargeFlat(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	// 单一模式：5000Wh × 150分/度 = 750分；服务费 5000×50/1000=250分
+	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bd.EnergyFeeCents != 750 || bd.ServiceFeeCents != 250 {
+		t.Fatalf("flat: got energy=%d service=%d", bd.EnergyFeeCents, bd.ServiceFeeCents)
+	}
+}
+
+func TestCalcChargeTouWithSnapshots(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	// 场站 1，分时段：峰 08:00-22:00 电价200服务费100；谷 22:00-06:00 电价80服务费20
+	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
+		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z'),
+		(1,'谷','22:00','06:00',80,20,1,'2026-01-01T00:00:00Z')`)
+	// 订单 1 的快照：
+	// 10:00 累计 0Wh
+	// 11:00 累计 3000Wh  → 差 3000Wh 归峰段(10:00) → 电费 3000*200/1000=600，服务费 3000*100/1000=300
+	// 23:00 累计 5000Wh  → 差 2000Wh 归峰段(11:00) → 电费 400，服务费 200
+	// 00:30 累计 8000Wh  → 差 3000Wh 归谷段(23:00) → 电费 240，服务费 60
+	snaps := []struct{ at string; wh int64 }{
+		{"2026-01-01T10:00:00+08:00", 0},
+		{"2026-01-01T11:00:00+08:00", 3000},
+		{"2026-01-01T23:00:00+08:00", 5000},
+		{"2026-01-02T00:30:00+08:00", 8000},
+	}
+	for _, s := range snaps {
+		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, s.at, s.wh)
+	}
+	// 总电量 8000Wh
+	bd, err := calcCharge(db, 1, 1, 8000, "tou", 150, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEnergy := int64(600 + 400 + 240)
+	wantService := int64(300 + 200 + 60)
+	if bd.EnergyFeeCents != wantEnergy || bd.ServiceFeeCents != wantService {
+		t.Fatalf("tou: got energy=%d service=%d, want %d/%d; segments=%+v",
+			bd.EnergyFeeCents, bd.ServiceFeeCents, wantEnergy, wantService, bd.Segments)
+	}
+	if len(bd.Segments) != 3 {
+		t.Fatalf("want 3 segments, got %d", len(bd.Segments))
+	}
+	// 谷段那条明细的服务费应为 60
+	if bd.Segments[2].ServiceFee != 60 || bd.Segments[2].Period != "谷" {
+		t.Fatalf("valley segment wrong: %+v", bd.Segments[2])
+	}
+}
+
+func TestCalcChargeTouFallbackNoSnapshots(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	// 分时模式但无快照 → 回退到统一电价
+	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bd.Mode != "flat_fallback" || bd.EnergyFeeCents != 750 || bd.ServiceFeeCents != 250 {
+		t.Fatalf("fallback: %+v", bd)
+	}
+}
+
+func TestCalcChargeTouGapFills(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
+		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z')`)
+	_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES
+		(1,'2026-01-01T10:00:00+08:00',0),(1,'2026-01-01T11:00:00+08:00',3000)`)
+	// 总电量 5000，但快照只覆盖 3000，剩余 2000 应按默认电价 150/服务费50 补齐
+	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bd.EnergyFeeCents != 3000*200/1000+2000*150/1000 || bd.ServiceFeeCents != 3000*100/1000+2000*50/1000 {
+		t.Fatalf("gap fill: %+v", bd)
+	}
+}

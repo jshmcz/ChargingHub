@@ -135,8 +135,16 @@ func (g *Gateway) handleTelemetry(f Frame) {
 		WHERE p.device_no=? AND g.gun_code=?`, f.DeviceNo, gunCode).Scan(&gunID); err != nil {
 		return
 	}
-	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,last_report_at=? WHERE gun_id=? AND status='charging'`,
-		int64(energyWh), time.Now().Format(time.RFC3339), gunID)
+	var orderID int64
+	if err := g.DB.QueryRow(`SELECT id FROM orders WHERE gun_id=? AND status='charging'`, gunID).Scan(&orderID); err != nil {
+		return
+	}
+	at := time.Now().Format(time.RFC3339)
+	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,last_report_at=? WHERE id=?`,
+		int64(energyWh), at, orderID)
+	// 每次上报记录一条电量快照，结算时按相邻快照差值归入对应时段，实现分时精确计费。
+	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`,
+		orderID, at, int64(energyWh))
 }
 
 func commandByte(command string) byte {

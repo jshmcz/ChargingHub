@@ -11,6 +11,8 @@ import {
   NavBar,
   Popup,
   PullRefresh,
+  Radio,
+  RadioGroup,
   Search,
   Switch,
   Tag,
@@ -19,8 +21,21 @@ import {
   showToast,
 } from 'vant'
 import { stationApi } from '@/api/stations'
-import type { Pile, Station, StationPayload } from '@/api/types'
-import { formatCents } from '@/utils/format'
+import type { Pile, Station, StationPayload, TariffPeriodInput } from '@/api/types'
+import { centsToYuan, formatCents, yuanToCents } from '@/utils/format'
+
+interface PeriodForm {
+  name: string
+  start: string
+  end: string
+  priceYuan: string
+  serviceYuan: string
+}
+
+const defaultPeriods = (): PeriodForm[] => [
+  { name: '峰', start: '08:00', end: '22:00', priceYuan: '1.5', serviceYuan: '0.5' },
+  { name: '谷', start: '22:00', end: '08:00', priceYuan: '0.8', serviceYuan: '0.5' },
+]
 
 const stations = ref<Station[]>([])
 const piles = ref<Pile[]>([])
@@ -41,6 +56,10 @@ const stationForm = reactive({
   stopThresholdCents: '2000',
   warnThresholdCents: '3000',
   settlementTimeoutHours: '24',
+  tariffMode: 'flat' as 'flat' | 'tou',
+  priceYuan: '1.5',
+  serviceYuan: '0',
+  periods: [] as PeriodForm[],
 })
 
 const pileOpen = ref(false)
@@ -67,6 +86,10 @@ function resetStationForm(): void {
   stationForm.stopThresholdCents = '2000'
   stationForm.warnThresholdCents = '3000'
   stationForm.settlementTimeoutHours = '24'
+  stationForm.tariffMode = 'flat'
+  stationForm.priceYuan = '1.5'
+  stationForm.serviceYuan = '0'
+  stationForm.periods = defaultPeriods()
 }
 
 function openCreate(): void {
@@ -74,7 +97,7 @@ function openCreate(): void {
   stationOpen.value = true
 }
 
-function openEdit(station: Station): void {
+async function openEdit(station: Station): Promise<void> {
   stationForm.id = station.id
   stationForm.name = station.name || ''
   stationForm.address = station.address || ''
@@ -85,7 +108,75 @@ function openEdit(station: Station): void {
   stationForm.stopThresholdCents = String(station.stopThresholdCents ?? 2000)
   stationForm.warnThresholdCents = String(station.warnThresholdCents ?? 3000)
   stationForm.settlementTimeoutHours = String(station.settlementTimeoutHours ?? 24)
+  stationForm.tariffMode = station.tariffMode === 'tou' ? 'tou' : 'flat'
+  stationForm.priceYuan = String(centsToYuan(station.priceCentsPerKwh ?? 150))
+  stationForm.serviceYuan = String(centsToYuan(station.serviceFeeCentsPerKwh ?? 0))
+  stationForm.periods = defaultPeriods()
   stationOpen.value = true
+  if (stationForm.tariffMode === 'tou') {
+    try {
+      const cfg = await stationApi.tariffs(station.id)
+      stationForm.priceYuan = String(centsToYuan(cfg.priceCentsPerKwh))
+      stationForm.serviceYuan = String(centsToYuan(cfg.serviceFeeCentsPerKwh))
+      stationForm.periods = cfg.periods.map((p) => ({
+        name: p.name,
+        start: p.start,
+        end: p.end,
+        priceYuan: String(centsToYuan(p.priceCentsPerKwh)),
+        serviceYuan: String(centsToYuan(p.serviceCentsPerKwh)),
+      }))
+    } catch {
+      // 读取失败时保留默认时段，用户仍可自行编辑后保存
+    }
+  }
+}
+
+function addPeriod(): void {
+  stationForm.periods.push({ name: '平', start: '', end: '', priceYuan: '1', serviceYuan: '0' })
+}
+
+function removePeriod(index: number): void {
+  stationForm.periods.splice(index, 1)
+}
+
+/** 分时段必须严格覆盖全天 24 小时、无重叠无空隙（与后端校验一致） */
+function validateTariffCoverage(): boolean {
+  const hhmm = (s: string): number => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim())
+    if (!m) return -1
+    const h = Number(m[1])
+    const min = Number(m[2])
+    if (h < 0 || h > 23 || min < 0 || min > 59) return -1
+    return h * 60 + min
+  }
+  const covered = new Array<boolean>(1440).fill(false)
+  for (const p of stationForm.periods) {
+    const start = hhmm(p.start)
+    const end = hhmm(p.end)
+    if (start < 0 || end < 0) {
+      showToast(`时段 ${p.start || '?'} - ${p.end || '?'} 的时间格式应为 HH:MM`)
+      return false
+    }
+    if (Number(p.priceYuan) <= 0) {
+      showToast('每个时段的电价必须大于 0')
+      return false
+    }
+    let e = end
+    if (e <= start) e += 1440
+    for (let m = start; m < e; m++) {
+      const idx = m >= 1440 ? m - 1440 : m
+      if (covered[idx]) {
+        showToast('时段之间存在重叠，请检查')
+        return false
+      }
+      covered[idx] = true
+    }
+  }
+  if (!covered.every(Boolean)) {
+    showToast('分时段必须覆盖全天 24 小时，存在未覆盖时间段')
+    return false
+  }
+  return true
 }
 
 function buildStationPayload(): StationPayload | null {
@@ -108,6 +199,23 @@ function buildStationPayload(): StationPayload | null {
     showToast('请填写 6 位行政区划码（如 320106，用于生成桩编号）')
     return null
   }
+  const price = Number(stationForm.priceYuan)
+  const service = Number(stationForm.serviceYuan)
+  if (!Number.isFinite(price) || price < 0 || !Number.isFinite(service) || service < 0) {
+    showToast('电价与服务费需为有效数字')
+    return null
+  }
+  let periods: TariffPeriodInput[] = []
+  if (stationForm.tariffMode === 'tou') {
+    if (!validateTariffCoverage()) return null
+    periods = stationForm.periods.map((p) => ({
+      name: p.name.trim(),
+      start: p.start.trim(),
+      end: p.end.trim(),
+      priceCentsPerKwh: yuanToCents(p.priceYuan),
+      serviceCentsPerKwh: yuanToCents(p.serviceYuan),
+    }))
+  }
   return {
     name: stationForm.name.trim(),
     address: stationForm.address.trim(),
@@ -118,6 +226,10 @@ function buildStationPayload(): StationPayload | null {
     stopThresholdCents: numbers[1],
     warnThresholdCents: numbers[2],
     settlementTimeoutHours: numbers[3],
+    priceCentsPerKwh: yuanToCents(price),
+    serviceFeeCentsPerKwh: yuanToCents(service),
+    tariffMode: stationForm.tariffMode,
+    periods,
   }
 }
 
@@ -279,8 +391,8 @@ onMounted(load)
         >
           <template #value>
             <div class="col station-value">
+              <span class="muted">{{ station.tariffMode === 'tou' ? '分时' : '单一' }} ¥{{ centsToYuan(station.priceCentsPerKwh ?? 150).toFixed(2) }}/度</span>
               <span class="muted">默认 {{ station.defaultStartTime || '--' }} 启动</span>
-              <span class="muted">门槛 ¥{{ formatCents(station.startThresholdCents) }}</span>
             </div>
           </template>
           <template #right-icon>
@@ -306,6 +418,45 @@ onMounted(load)
         <Field v-model="stationForm.stopThresholdCents" label="断电门槛(分)" type="digit" />
         <Field v-model="stationForm.warnThresholdCents" label="预警门槛(分)" type="digit" />
         <Field v-model="stationForm.settlementTimeoutHours" label="结算超时(小时)" type="digit" />
+
+        <div class="section-title">充电资费</div>
+        <Cell title="计费模式" label="分时电价需覆盖全天 24 小时">
+          <template #right-icon>
+            <RadioGroup v-model="stationForm.tariffMode" direction="horizontal">
+              <Radio name="flat">单一</Radio>
+              <Radio name="tou">分时</Radio>
+            </RadioGroup>
+          </template>
+        </Cell>
+        <Field
+          v-model="stationForm.priceYuan"
+          :label="stationForm.tariffMode === 'tou' ? '默认电价(元/度)' : '电价(元/度)'"
+          type="number"
+        />
+        <Field
+          v-model="stationForm.serviceYuan"
+          :label="stationForm.tariffMode === 'tou' ? '默认服务费(元/度)' : '服务费(元/度)'"
+          type="number"
+        />
+        <template v-if="stationForm.tariffMode === 'tou'">
+          <div class="muted tariff-hint">
+            分时按各时段分别计费；时段必须覆盖全天、不可重叠或留空。默认电价仅用于无上报轨迹的兜底。
+          </div>
+          <div v-for="(p, index) in stationForm.periods" :key="index" class="period-card">
+            <div class="period-head">
+              <span>时段 {{ index + 1 }}</span>
+              <Button size="mini" plain type="danger" @click="removePeriod(index)">删除</Button>
+            </div>
+            <Field v-model="p.name" label="名称" placeholder="峰 / 平 / 谷 / 尖" />
+            <Field v-model="p.start" label="开始" placeholder="08:00" />
+            <Field v-model="p.end" label="结束" placeholder="22:00" />
+            <Field v-model="p.priceYuan" label="电费(元/度)" type="number" />
+            <Field v-model="p.serviceYuan" label="服务费(元/度)" type="number" />
+          </div>
+          <div class="period-add">
+            <Button size="small" block plain type="primary" @click="addPeriod">+ 添加时段</Button>
+          </div>
+        </template>
       </div>
       <div class="form-actions">
         <Button block @click="stationOpen = false">取消</Button>
@@ -418,5 +569,39 @@ onMounted(load)
 .popup-foot,
 .form-actions {
   padding-bottom: calc(16px + env(safe-area-inset-bottom));
+}
+
+.section-title {
+  padding: 14px 16px 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1989fa;
+}
+
+.tariff-hint {
+  padding: 0 16px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.period-card {
+  margin: 8px 12px;
+  padding: 6px 0;
+  border: 1px solid #ebedf0;
+  border-radius: 8px;
+  background: #fafafa;
+}
+
+.period-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.period-add {
+  padding: 4px 16px 12px;
 }
 </style>

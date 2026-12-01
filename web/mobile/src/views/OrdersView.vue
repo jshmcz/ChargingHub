@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Cell, CellGroup, Empty, Loading, NavBar, PullRefresh, Tag } from 'vant'
+import { Cell, CellGroup, Collapse, CollapseItem, Empty, Loading, NavBar, PullRefresh, Tag } from 'vant'
 import { orderApi } from '@/api/orders'
 import type { Order } from '@/api/types'
-import { formatCents, formatTime, orderStatusText, orderStatusType } from '@/utils/format'
+import { formatCents, formatKwh, formatTime, orderStatusText, orderStatusType } from '@/utils/format'
 
 const orders = ref<Order[]>([])
 const loading = ref(true)
@@ -35,30 +35,50 @@ onMounted(load)
         <Loading type="spinner" />
       </div>
       <Empty v-else-if="orders.length === 0" image="search" description="暂无充电订单" />
-      <CellGroup v-else inset>
-        <Cell
-          v-for="item in orders"
-          :key="item.id"
-          :title="item.stationName || `订单 ${String(item.orderNo ?? item.id).slice(0, 16)}`"
-        >
-          <template #value>
-            <div class="col order-value">
-              <Tag :type="orderStatusType(item.status)" size="medium">
-                {{ orderStatusText(item.status) }}
-              </Tag>
-              <span :class="item.status === 'settled' ? 'muted' : 'money'">
-                ¥{{ formatCents(item.amountCents) }}
-              </span>
-            </div>
-          </template>
-          <template #label>
-            <div class="col order-label">
-              <span>开始：{{ formatTime(item.startTime || item.createdAt) }}</span>
-              <span v-if="item.endTime">结束：{{ formatTime(item.endTime) }}</span>
-            </div>
-          </template>
-        </Cell>
-      </CellGroup>
+      <div v-else>
+        <div v-for="item in orders" :key="item.id" class="order-card">
+          <CellGroup inset>
+            <Cell
+              :title="item.stationName || `订单 ${String(item.orderNo ?? item.id).slice(0, 16)}`"
+            >
+              <template #value>
+                <div class="col order-value">
+                  <Tag :type="orderStatusType(item.status)" size="medium">
+                    {{ orderStatusText(item.status) }}
+                  </Tag>
+                  <span :class="item.status === 'settled' ? 'muted' : 'money'">
+                    ¥{{ formatCents(item.amountCents) }}
+                  </span>
+                </div>
+              </template>
+              <template #label>
+                <div class="col order-label">
+                  <span>开始：{{ formatTime(item.startTime || item.createdAt) }}</span>
+                  <span v-if="item.endTime">结束：{{ formatTime(item.endTime) }}</span>
+                  <span v-if="item.energyWh">电量 {{ formatKwh(item.energyWh) }} 度</span>
+                  <span v-if="item.status === 'settled'">
+                    电费 ¥{{ formatCents(item.energyFeeCents) }} · 服务费 ¥{{ formatCents(item.serviceFeeCents) }}
+                  </span>
+                </div>
+              </template>
+            </Cell>
+          </CellGroup>
+          <Collapse v-if="item.tariffDetail?.segments?.length" class="order-collapse">
+            <CollapseItem :title="`计费明细（${item.tariffDetail.segments.length} 段）`">
+              <div
+                v-for="(seg, index) in item.tariffDetail.segments"
+                :key="index"
+                class="seg-row"
+              >
+                <span>{{ seg.period }} · {{ seg.from }} ~ {{ seg.to }}</span>
+                <span>
+                  {{ formatKwh(seg.energyWh) }} 度 · ¥{{ formatCents(seg.energyFeeCents + seg.serviceFeeCents) }}
+                </span>
+              </div>
+            </CollapseItem>
+          </Collapse>
+        </div>
+      </div>
       <div v-if="!loading && orders.length > 0" class="muted list-foot">
         共 {{ orders.length }} 条订单
       </div>
@@ -79,5 +99,29 @@ onMounted(load)
 .list-foot {
   text-align: center;
   padding: 16px 0;
+}
+
+.order-card {
+  margin-bottom: 10px;
+}
+
+.order-collapse {
+  margin: 0 12px;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.seg-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: 12px;
+  color: #646566;
+  border-bottom: 1px solid #f2f3f5;
+}
+
+.seg-row:last-child {
+  border-bottom: none;
 }
 </style>

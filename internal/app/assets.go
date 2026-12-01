@@ -20,7 +20,17 @@ type Station struct {
 	WarnThresholdCents   int64
 	SettlementTimeoutHrs int64
 	PriceCentsPerKWh     int64
+	ServiceFeeCentsPerKWh int64
+	TariffMode           string
 	Status               string
+}
+
+type tariffPeriodReq struct {
+	Name                 string `json:"name"`
+	Start                string `json:"start"`
+	End                  string `json:"end"`
+	PriceCentsPerKWh     int64  `json:"priceCentsPerKwh"`
+	ServiceCentsPerKWh   int64  `json:"serviceCentsPerKwh"`
 }
 
 type stationReq struct {
@@ -35,6 +45,9 @@ type stationReq struct {
 	WarnThresholdCents   int64  `json:"warnThresholdCents"`
 	SettlementTimeoutHrs int64  `json:"settlementTimeoutHours"`
 	PriceCentsPerKWh     int64  `json:"priceCentsPerKwh"`
+	ServiceFeeCentsPerKWh int64  `json:"serviceFeeCentsPerKwh"`
+	TariffMode           string `json:"tariffMode"`
+	Periods              []tariffPeriodReq `json:"periods"`
 	Status               string `json:"status"`
 }
 
@@ -58,17 +71,86 @@ func normalizeStation(req *stationReq) {
 	if req.PriceCentsPerKWh <= 0 {
 		req.PriceCentsPerKWh = 150
 	}
+	if req.TariffMode != "tou" {
+		req.TariffMode = "flat"
+	}
+	if req.ServiceFeeCentsPerKWh < 0 {
+		req.ServiceFeeCentsPerKWh = 0
+	}
 	if req.Status == "" {
 		req.Status = "active"
 	}
 }
 
+// validatePeriods 校验分时段配置：时段合法且必须覆盖全天 24 分钟（无缝隙、无重叠）。
+func validatePeriods(periods []tariffPeriodReq) error {
+	if len(periods) == 0 {
+		return fail(400, "分时模式必须配置至少一个时段")
+	}
+	// 用 1440 个布尔位标记覆盖情况。
+	covered := make([]bool, 1440)
+	for _, p := range periods {
+		start, end := parseHHMM(p.Start), parseHHMM(p.End)
+		if start < 0 || end < 0 {
+			return fail(400, "时段时间格式必须为 HH:MM")
+		}
+		if p.PriceCentsPerKWh <= 0 {
+			return fail(400, "时段电价必须大于 0")
+		}
+		if p.ServiceCentsPerKWh < 0 {
+			return fail(400, "服务费不能为负数")
+		}
+		// 逐分钟标记（跨天时 end 加 1440）。
+		e := end
+		if e <= start {
+			e += 1440
+		}
+		for m := start; m < e; m++ {
+			idx := m
+			if idx >= 1440 {
+				idx -= 1440
+			}
+			if covered[idx] {
+				return fail(400, "时段之间存在重叠，请检查配置")
+			}
+			covered[idx] = true
+		}
+	}
+	for _, ok := range covered {
+		if !ok {
+			return fail(400, "分时段必须覆盖全天 24 小时，存在未覆盖的时间段")
+		}
+	}
+	return nil
+}
+
+// savePeriods 覆盖式保存场站分时段配置。
+func (a *App) savePeriods(stationID int64, periods []tariffPeriodReq) error {
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM station_tariffs WHERE station_id=?`, stationID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for _, p := range periods {
+		_, err = tx.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at)
+			VALUES(?,?,?,?,?,?,1,?)`, stationID, p.Name, p.Start, p.End, p.PriceCentsPerKWh, p.ServiceCentsPerKWh, now())
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (a *App) getStation(id, tenantID int64) (Station, error) {
 	var st Station
 	err := a.DB.QueryRow(`SELECT id,tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,stop_threshold_cents,
-		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
+		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
 		Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.Status)
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.TariffMode, &st.Status)
 	return st, err
 }
 
@@ -76,7 +158,7 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT st.id,st.tenant_id,st.name,st.address,st.area_code,st.area_name,st.default_start_time,st.start_threshold_cents,st.stop_threshold_cents,
-		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.status,COALESCE(t.name,'')
+		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.tariff_mode,st.status,COALESCE(t.name,'')
 		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -99,7 +181,7 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 		var st Station
 		var tenantName string
 		if err = rows.Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.Status, &tenantName); err != nil {
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.TariffMode, &st.Status, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -117,6 +199,7 @@ func stationMap(st Station) map[string]any {
 		"defaultStartTime": st.DefaultStartTime, "startThresholdCents": st.StartThresholdCents,
 		"stopThresholdCents": st.StopThresholdCents, "warnThresholdCents": st.WarnThresholdCents,
 		"settlementTimeoutHours": st.SettlementTimeoutHrs, "priceCentsPerKwh": st.PriceCentsPerKWh,
+		"serviceFeeCentsPerKwh": st.ServiceFeeCentsPerKWh, "tariffMode": st.TariffMode,
 		"status": st.Status,
 	}
 }
@@ -137,16 +220,47 @@ func (a *App) createStation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	res, err := a.DB.Exec(`INSERT INTO stations(tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,
-		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,status,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
-		req.StartThresholdCents, req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs,
-		req.PriceCentsPerKWh, req.Status, now())
+	if req.TariffMode == "tou" {
+		if err = validatePeriods(req.Periods); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	tx, err := a.DB.Begin()
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
+	res, err := tx.Exec(`INSERT INTO stations(tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,
+		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
+		req.StartThresholdCents, req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs,
+		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, now())
+	if err != nil {
+		_ = tx.Rollback()
+		writeErr(w, err)
+		return
+	}
 	id, _ := res.LastInsertId()
+	if req.TariffMode == "tou" {
+		if _, err = tx.Exec(`DELETE FROM station_tariffs WHERE station_id=?`, id); err != nil {
+			_ = tx.Rollback()
+			writeErr(w, err)
+			return
+		}
+		for _, p := range req.Periods {
+			if _, err = tx.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at)
+				VALUES(?,?,?,?,?,?,1,?)`, id, p.Name, p.Start, p.End, p.PriceCentsPerKWh, p.ServiceCentsPerKWh, now()); err != nil {
+				_ = tx.Rollback()
+				writeErr(w, err)
+				return
+			}
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		writeErr(w, err)
+		return
+	}
 	req.Name = ""
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
 }
@@ -163,20 +277,50 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	normalizeStation(&req)
+	if req.TariffMode == "tou" {
+		if err = validatePeriods(req.Periods); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	tx, err := a.DB.Begin()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	if current(r).Role == "super" {
-		_, err = a.DB.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,status=?
+		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,tariff_mode=?,status=?
 			WHERE id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.Status, id)
+			req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, id)
 	} else {
-		_, err = a.DB.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,status=?
+		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,tariff_mode=?,status=?
 			WHERE id=? AND tenant_id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.Status, id, current(r).TenantID)
+			req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, id, current(r).TenantID)
 	}
 	if err != nil {
+		_ = tx.Rollback()
+		writeErr(w, err)
+		return
+	}
+	_, err = tx.Exec(`DELETE FROM station_tariffs WHERE station_id=?`, id)
+	if err == nil && req.TariffMode == "tou" {
+		for _, p := range req.Periods {
+			if _, err = tx.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at)
+				VALUES(?,?,?,?,?,?,1,?)`, id, p.Name, p.Start, p.End, p.PriceCentsPerKWh, p.ServiceCentsPerKWh, now()); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		writeErr(w, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -433,4 +577,46 @@ func (a *App) getGun(id, tenantID int64) (gunInfo, error) {
 		JOIN piles p ON p.id=g.pile_id WHERE g.id=? AND g.tenant_id=?`, id, tenantID).
 		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID)
 	return g, err
+}
+
+// getStationTariffs 返回场站的分时段资费配置（含计费模式与默认单价），用于前端编辑回填。
+func (a *App) getStationTariffs(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	s := current(r)
+	var tenantID int64
+	if s.Role == "super" {
+		err = a.DB.QueryRow(`SELECT tenant_id FROM stations WHERE id=?`, id).Scan(&tenantID)
+	} else {
+		err = a.DB.QueryRow(`SELECT tenant_id FROM stations WHERE id=? AND tenant_id=?`, id, s.TenantID).Scan(&tenantID)
+	}
+	if err != nil {
+		writeErr(w, fail(404, "场站不存在"))
+		return
+	}
+	var price, svc int64
+	var mode string
+	if err = a.DB.QueryRow(`SELECT price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode FROM stations WHERE id=?`, id).
+		Scan(&price, &svc, &mode); err != nil {
+		writeErr(w, err)
+		return
+	}
+	periods, err := loadPeriods(a.DB, id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := []map[string]any{}
+	for _, p := range periods {
+		out = append(out, map[string]any{
+			"id": p.ID, "name": p.Name, "start": p.Start, "end": p.End,
+			"priceCentsPerKwh": p.PriceCentsPerKWh, "serviceCentsPerKwh": p.ServiceCentsPerKWh,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tariffMode": mode, "priceCentsPerKwh": price, "serviceFeeCentsPerKwh": svc, "periods": out,
+	})
 }

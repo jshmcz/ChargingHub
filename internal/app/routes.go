@@ -30,6 +30,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/stations", a.requireAuth(a.listStations))
 	mux.HandleFunc("POST /api/stations", a.requireAuth(tenantManage(a.createStation)))
 	mux.HandleFunc("PUT /api/stations/{id}", a.requireAuth(tenantManage(a.updateStation)))
+	mux.HandleFunc("GET /api/stations/{id}/tariffs", a.requireAuth(a.getStationTariffs))
 	mux.HandleFunc("GET /api/piles", a.requireAuth(a.listPiles))
 	mux.HandleFunc("POST /api/piles", a.requireAuth(tenantManage(a.createPile)))
 	mux.HandleFunc("PUT /api/piles/{id}", a.requireAuth(tenantManage(a.updatePile)))

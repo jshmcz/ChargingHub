@@ -8,6 +8,22 @@ export function yuan(cents?: number | null): string {
   return `¥${formatCents(cents)}`
 }
 
+/** 分转元数字（用于资费单价输入回填） */
+export function centsToYuan(cents?: number | null): number {
+  return Number(((Number(cents ?? 0)) / 100).toFixed(2))
+}
+
+/** 元转分，四舍五入为整数（后端单价按 分/度 存储） */
+export function yuanToCents(value: number | string): number {
+  const num = typeof value === 'string' ? Number(value) : value
+  return Math.round((Number.isFinite(num) ? num : 0) * 100)
+}
+
+/** 瓦时转千瓦时（度） */
+export function formatKwh(wh?: number | null): string {
+  return (Number(wh ?? 0) / 1000).toFixed(2)
+}
+
 /** 带正负号的流水金额 */
 export function signedYuan(cents?: number | null): string {
   const value = Number(cents ?? 0)

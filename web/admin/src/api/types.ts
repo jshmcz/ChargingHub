@@ -62,6 +62,9 @@ export interface Station {
   stopThresholdCents: number
   warnThresholdCents: number
   settlementTimeoutHours: number
+  priceCentsPerKwh?: number
+  serviceFeeCentsPerKwh?: number
+  tariffMode?: 'flat' | 'tou'
   createdAt?: string
 }
 
@@ -147,6 +150,14 @@ export interface Order {
   status: OrderStatus
   amountCents: number
   energyWh?: number
+  energyFeeCents?: number
+  serviceFeeCents?: number
+  tariffDetail?: {
+    mode?: string
+    energyFeeCents?: number
+    serviceFeeCents?: number
+    segments?: { period: string; from: string; to: string; energyWh: number; energyFeeCents: number; serviceFeeCents: number }[]
+  }
   startTime?: string
   endTime?: string
   settleAt?: string

@@ -16,8 +16,9 @@ import {
 import { chargeApi } from '@/api/charge'
 import { reservationApi } from '@/api/reservations'
 import { stationApi } from '@/api/stations'
-import type { Gun, Station } from '@/api/types'
+import type { Gun, Station, StationTariffs } from '@/api/types'
 import {
+  centsToYuan,
   formatCents,
   formatTime,
   gunStatusText,
@@ -29,6 +30,7 @@ const router = useRouter()
 const stationId = computed(() => String(route.params.id ?? ''))
 
 const station = ref<Station | null>(null)
+const periods = ref<StationTariffs['periods']>([])
 const guns = ref<Gun[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
@@ -47,6 +49,14 @@ async function load(): Promise<void> {
     const list = await stationApi.list()
     const found = list.find((item) => item.id === stationId.value) || null
     station.value = found
+    periods.value = []
+    if (found?.tariffMode === 'tou') {
+      try {
+        periods.value = (await stationApi.tariffs(stationId.value)).periods
+      } catch {
+        // 资费读取失败不影响充电入口
+      }
+    }
     const remoteGuns = await stationApi.guns(stationId.value)
     guns.value = remoteGuns.length
       ? remoteGuns
@@ -124,6 +134,19 @@ onMounted(load)
         <Cell title="默认启动时间" :value="station?.defaultStartTime || '-'" />
         <Cell title="启动门槛" :value="`¥${formatCents(station?.startThresholdCents)}`" />
         <Cell title="断电 / 预警门槛" :value="`¥${formatCents(station?.stopThresholdCents)} / ¥${formatCents(station?.warnThresholdCents)}`" />
+        <Cell title="计费方式" :value="station?.tariffMode === 'tou' ? '分时电价' : '单一电价'" />
+        <Cell
+          title="电费 / 服务费"
+          :value="`¥${centsToYuan(station?.priceCentsPerKwh ?? 150).toFixed(2)} / ¥${centsToYuan(station?.serviceFeeCentsPerKwh ?? 0).toFixed(2)} 元/度`"
+        />
+        <template v-if="station?.tariffMode === 'tou' && periods.length">
+          <Cell
+            v-for="p in periods"
+            :key="p.id"
+            :title="`${p.name || '时段'} ${p.start}-${p.end}`"
+            :value="`¥${centsToYuan(p.priceCentsPerKwh).toFixed(2)} + ¥${centsToYuan(p.serviceCentsPerKwh).toFixed(2)} 元/度`"
+          />
+        </template>
       </CellGroup>
 
       <div class="section-title">充电枪状态</div>

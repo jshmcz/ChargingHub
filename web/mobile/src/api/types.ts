@@ -66,13 +66,68 @@ export interface Station {
   warnThresholdCents: number
   settlementTimeoutHours: number
   status?: string
+  /** 计费模式：flat 单一电价 / tou 分时电价 */
+  tariffMode?: 'flat' | 'tou'
+  /** 默认电价（分/度） */
+  priceCentsPerKwh?: number
+  /** 默认服务费（分/度） */
+  serviceFeeCentsPerKwh?: number
   piles?: Pile[]
   guns?: Gun[]
   availableGuns?: number
   totalGuns?: number
 }
 
-export type StationPayload = Omit<Station, 'id' | 'status' | 'piles' | 'guns' | 'availableGuns' | 'totalGuns'>
+/** 一个分时段资费，金额单位均为 分/度 */
+export interface TariffPeriodInput {
+  name: string
+  start: string
+  end: string
+  priceCentsPerKwh: number
+  serviceCentsPerKwh: number
+}
+
+/** GET /stations/{id}/tariffs 返回 */
+export interface StationTariffs {
+  tariffMode: 'flat' | 'tou'
+  priceCentsPerKwh: number
+  serviceFeeCentsPerKwh: number
+  periods: (TariffPeriodInput & { id: number })[]
+}
+
+/** 结算明细中的一个计费段 */
+export interface ChargeSegment {
+  period: string
+  from: string
+  to: string
+  energyWh: number
+  energyFeeCents: number
+  serviceFeeCents: number
+}
+
+/** 订单结算明细（存入 tariff_detail） */
+export interface ChargeBreakdown {
+  energyFeeCents: number
+  serviceFeeCents: number
+  mode: string
+  segments?: ChargeSegment[]
+}
+
+export interface StationPayload {
+  name: string
+  address: string
+  areaCode: string
+  areaName: string
+  defaultStartTime: string
+  startThresholdCents: number
+  stopThresholdCents: number
+  warnThresholdCents: number
+  settlementTimeoutHours: number
+  priceCentsPerKwh: number
+  serviceFeeCentsPerKwh: number
+  tariffMode: 'flat' | 'tou'
+  periods: TariffPeriodInput[]
+}
 
 export interface PilePayload {
   stationId: string
@@ -163,6 +218,12 @@ export interface Order {
   phone?: string
   status: OrderStatus
   amountCents?: number
+  /** 电费（分） */
+  energyFeeCents?: number
+  /** 服务费（分） */
+  serviceFeeCents?: number
+  /** 分时段计费明细 */
+  tariffDetail?: ChargeBreakdown | null
   energyWh?: number
   energyKwh?: number
   startTime?: string
