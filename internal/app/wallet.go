@@ -84,8 +84,10 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
-	query := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,u.phone,u.name,u.id
-		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id WHERE 1=1`
+	query := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,u.phone,u.name,u.id,
+		COALESCE(l.operator_id,0),COALESCE(op.name,''),COALESCE(op.phone,'')
+		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN users op ON op.id=l.operator_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
 		query += ` AND l.tenant_id=?`
@@ -112,16 +114,18 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, userID int64
-		var kind, method, voucher, remark, bizNo, created, phone, name string
+		var id, userID, operatorID int64
+		var kind, method, voucher, remark, bizNo, created, phone, name, operatorName, operatorPhone string
 		var amount, after int64
-		if err = rows.Scan(&id, &kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created, &phone, &name, &userID); err != nil {
+		if err = rows.Scan(&id, &kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created, &phone, &name, &userID,
+			&operatorID, &operatorName, &operatorPhone); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
 			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created,
-			"phone": phone, "name": name, "userId": userID})
+			"phone": phone, "name": name, "userId": userID,
+			"operatorId": operatorID, "operatorName": operatorName, "operatorPhone": operatorPhone})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -165,8 +169,11 @@ func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	rows, err := a.DB.Query(`SELECT kind,amount_cents,balance_after,method,voucher_no,remark,biz_no,created_at
-		FROM wallet_ledgers WHERE tenant_id=? AND tenant_user_id=? ORDER BY id DESC LIMIT 200`, s.TenantID, s.TenantUserID)
+	rows, err := a.DB.Query(`SELECT l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,
+		COALESCE(l.operator_id,0),COALESCE(op.name,''),COALESCE(op.phone,''),COALESCE(u.name,''),COALESCE(u.phone,'')
+		FROM wallet_ledgers l LEFT JOIN users op ON op.id=l.operator_id
+		JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id
+		WHERE l.tenant_id=? AND l.tenant_user_id=? ORDER BY l.id DESC LIMIT 200`, s.TenantID, s.TenantUserID)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -174,14 +181,17 @@ func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var kind, method, voucher, remark, bizNo, created string
-		var amount, after int64
-		if err = rows.Scan(&kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created); err != nil {
+		var kind, method, voucher, remark, bizNo, created, operatorName, operatorPhone, name, phone string
+		var amount, after, operatorID int64
+		if err = rows.Scan(&kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created,
+			&operatorID, &operatorName, &operatorPhone, &name, &phone); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
-			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created})
+			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created,
+			"name": name, "phone": phone,
+			"operatorId": operatorID, "operatorName": operatorName, "operatorPhone": operatorPhone})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

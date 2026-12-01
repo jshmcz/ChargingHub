@@ -179,7 +179,7 @@ onMounted(load)
           v-for="item in ledgers"
           :key="item.id"
           :title="ledgerText(item.type)"
-          :label="formatTime(item.createdAt || item.createTime)"
+          :label="`${formatTime(item.createdAt || item.createTime)}${item.operatorName ? ' · 经办：' + item.operatorName + (item.operatorPhone ? '（' + item.operatorPhone + '）' : '') : (item.type === 'recharge' || item.type === 'refund' ? ' · 经办：系统' : '')}`"
         >
           <template #value>
             <div class="col ledger-value">

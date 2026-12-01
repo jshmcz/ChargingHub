@@ -29,6 +29,11 @@ async function onRefresh(): Promise<void> {
   refreshing.value = false
 }
 
+function isManual(item: Ledger): boolean {
+  const t = item.kind || item.type
+  return t === 'recharge' || t === 'refund'
+}
+
 onMounted(load)
 </script>
 
@@ -75,6 +80,8 @@ onMounted(load)
           <template #label>
             <div class="col">
               <span>{{ formatTime(item.createdAt || item.createTime) }}</span>
+              <span v-if="item.operatorName" class="ellipsis operator">经办：{{ item.operatorName }}（{{ item.operatorPhone || '—' }}）</span>
+              <span v-else-if="isManual(item)" class="ellipsis operator">经办：系统</span>
               <span v-if="item.remark" class="ellipsis remark">{{ item.remark }}</span>
             </div>
           </template>
@@ -133,7 +140,13 @@ onMounted(load)
   font-weight: 600;
 }
 
+.operator {
+  font-size: 12px;
+  color: var(--ch-text2, #646566);
+}
+
 .remark {
   max-width: 180px;
+  font-size: 12px;
 }
 </style>

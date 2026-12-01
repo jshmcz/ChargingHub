@@ -116,6 +116,9 @@ export interface Ledger {
   voucherNo: string
   remark: string
   createdAt?: string
+  operatorId?: number
+  operatorName?: string
+  operatorPhone?: string
 }
 
 export interface Reservation {

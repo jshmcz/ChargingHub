@@ -36,6 +36,12 @@
         <el-table-column label="方式" width="110">
           <template #default="{ row }">{{ methodText(row.method) }}</template>
         </el-table-column>
+        <el-table-column label="经办人" min-width="160">
+          <template #default="{ row }">
+            <template v-if="row.operatorName">{{ row.operatorName }}（{{ row.operatorPhone || '—' }}）</template>
+            <span v-else class="text-muted">系统</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="voucherNo" label="凭证号" min-width="140" />
         <el-table-column prop="remark" label="备注" min-width="160" />
         <el-table-column label="时间" min-width="170">

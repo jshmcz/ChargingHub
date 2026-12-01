@@ -103,6 +103,7 @@ export interface Ledger {
   id: string
   userId?: string
   type?: LedgerType
+  kind?: LedgerType
   amountCents: number
   balanceCents?: number
   method?: string
@@ -110,6 +111,11 @@ export interface Ledger {
   remark?: string
   createdAt?: string
   createTime?: string
+  name?: string
+  phone?: string
+  operatorId?: string
+  operatorName?: string
+  operatorPhone?: string
 }
 
 export type ReservationStatus =
