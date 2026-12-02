@@ -304,12 +304,26 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var detail any
+		meteredWh, billedWh, lossPct := energyWh, energyWh, float64(0)
 		if tariffDetail != "" {
-			_ = json.Unmarshal([]byte(tariffDetail), &detail)
+			if e := json.Unmarshal([]byte(tariffDetail), &detail); e == nil {
+				if m, ok := detail.(map[string]any); ok {
+					if v, ok := m["meteredEnergyWh"].(float64); ok && v > 0 {
+						meteredWh = int64(v)
+					}
+					if v, ok := m["billedEnergyWh"].(float64); ok && v > 0 {
+						billedWh = int64(v)
+					}
+					if v, ok := m["lossPercent"].(float64); ok {
+						lossPct = v
+					}
+				}
+			}
 		}
 		out = append(out, map[string]any{"id": id, "status": status, "startAt": startAt, "endAt": endAt,
-			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh, "amountCents": amount,
-			"energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
+			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh,
+			"meteredEnergyWh": meteredWh, "billedEnergyWh": billedWh, "lossPercent": lossPct,
+			"amountCents": amount, "energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
 			"stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -344,16 +358,17 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 func (a *App) settleOrder(orderID int64) error {
 	var tenantID, tuID, stationID, energyWh, gunID int64
 	var price, serviceFee int64
+	var loss float64
 	var mode string
 	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
-		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.tariff_mode
+		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.loss_percent,s.tariff_mode
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &mode)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &loss, &mode)
 	if err != nil {
 		return err
 	}
 
-	bd, err := calcCharge(a.DB, orderID, stationID, energyWh, mode, price, serviceFee)
+	bd, err := calcCharge(a.DB, orderID, stationID, energyWh, mode, price, serviceFee, loss)
 	if err != nil {
 		return err
 	}
@@ -384,9 +399,14 @@ func (a *App) settleOrder(orderID int64) error {
 	_, err = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
 		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID)
 	if err == nil {
+		usage := "用电 " + strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64) + " 度"
+		if bd.LossEnergyWh > 0 {
+			usage += "（计费 " + strconv.FormatFloat(float64(bd.BilledEnergyWh)/1000, 'f', 2, 64) +
+				" 度，损耗 " + strconv.FormatFloat(bd.LossPercent, 'f', 1, 64) + "%）"
+		}
 		a.enqueueNotify(tenantID, a.userIDOfTenantUser(tuID), "settled", "充电已结算",
-			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，用电 "+strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64)+
-				" 度，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
+			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，"+usage+
+				"，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
 				"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
 	}
 	return err

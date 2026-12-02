@@ -72,6 +72,12 @@ export interface Station {
   priceCentsPerKwh?: number
   /** 默认服务费（分/度） */
   serviceFeeCentsPerKwh?: number
+  /** 损耗率（%），计费电量 = 表计电量 × (1 + 损耗率) */
+  lossPercent?: number
+  /** 分时场站当前时段实际价格（后端按北京时间计算） */
+  currentPriceCentsPerKwh?: number
+  currentServiceFeeCentsPerKwh?: number
+  currentPeriodName?: string
   piles?: Pile[]
   guns?: Gun[]
   availableGuns?: number
@@ -92,6 +98,10 @@ export interface StationTariffs {
   tariffMode: 'flat' | 'tou'
   priceCentsPerKwh: number
   serviceFeeCentsPerKwh: number
+  lossPercent?: number
+  currentPriceCentsPerKwh?: number
+  currentServiceFeeCentsPerKwh?: number
+  currentPeriodName?: string
   periods: (TariffPeriodInput & { id: number })[]
 }
 
@@ -101,6 +111,7 @@ export interface ChargeSegment {
   from: string
   to: string
   energyWh: number
+  billedEnergyWh?: number
   energyFeeCents: number
   serviceFeeCents: number
 }
@@ -110,6 +121,10 @@ export interface ChargeBreakdown {
   energyFeeCents: number
   serviceFeeCents: number
   mode: string
+  meteredEnergyWh?: number
+  billedEnergyWh?: number
+  lossPercent?: number
+  lossEnergyWh?: number
   segments?: ChargeSegment[]
 }
 
@@ -125,6 +140,7 @@ export interface StationPayload {
   settlementTimeoutHours: number
   priceCentsPerKwh: number
   serviceFeeCentsPerKwh: number
+  lossPercent?: number
   tariffMode: 'flat' | 'tou'
   periods: TariffPeriodInput[]
 }
@@ -225,6 +241,9 @@ export interface Order {
   /** 分时段计费明细 */
   tariffDetail?: ChargeBreakdown | null
   energyWh?: number
+  meteredEnergyWh?: number
+  billedEnergyWh?: number
+  lossPercent?: number
   energyKwh?: number
   startTime?: string
   startAt?: string

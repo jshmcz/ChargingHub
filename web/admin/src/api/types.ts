@@ -64,6 +64,11 @@ export interface Station {
   settlementTimeoutHours: number
   priceCentsPerKwh?: number
   serviceFeeCentsPerKwh?: number
+  lossPercent?: number
+  /** 分时场站当前时段实际执行的价格（后端按北京时间计算） */
+  currentPriceCentsPerKwh?: number
+  currentServiceFeeCentsPerKwh?: number
+  currentPeriodName?: string
   tariffMode?: 'flat' | 'tou'
   createdAt?: string
 }
@@ -150,13 +155,16 @@ export interface Order {
   status: OrderStatus
   amountCents: number
   energyWh?: number
+  meteredEnergyWh?: number
+  billedEnergyWh?: number
+  lossPercent?: number
   energyFeeCents?: number
   serviceFeeCents?: number
   tariffDetail?: {
     mode?: string
     energyFeeCents?: number
     serviceFeeCents?: number
-    segments?: { period: string; from: string; to: string; energyWh: number; energyFeeCents: number; serviceFeeCents: number }[]
+    segments?: { period: string; from: string; to: string; energyWh: number; billedEnergyWh?: number; energyFeeCents: number; serviceFeeCents: number }[]
   }
   startTime?: string
   endTime?: string

@@ -59,6 +59,7 @@ const stationForm = reactive({
   tariffMode: 'flat' as 'flat' | 'tou',
   priceYuan: '1.5',
   serviceYuan: '0',
+  lossPercent: '0',
   periods: [] as PeriodForm[],
 })
 
@@ -75,6 +76,14 @@ const stationPiles = computed(() =>
   piles.value.filter((pile) => pile.stationId === pileStationId.value),
 )
 
+/** 分时场站优先显示当前时段价格，其余显示默认电价 */
+function currentPrice(station: Station): number {
+  if (station.tariffMode === 'tou' && station.currentPriceCentsPerKwh !== undefined) {
+    return station.currentPriceCentsPerKwh
+  }
+  return station.priceCentsPerKwh ?? 150
+}
+
 function resetStationForm(): void {
   stationForm.id = ''
   stationForm.name = ''
@@ -89,6 +98,7 @@ function resetStationForm(): void {
   stationForm.tariffMode = 'flat'
   stationForm.priceYuan = '1.5'
   stationForm.serviceYuan = '0'
+  stationForm.lossPercent = '0'
   stationForm.periods = defaultPeriods()
 }
 
@@ -111,6 +121,7 @@ async function openEdit(station: Station): Promise<void> {
   stationForm.tariffMode = station.tariffMode === 'tou' ? 'tou' : 'flat'
   stationForm.priceYuan = String(centsToYuan(station.priceCentsPerKwh ?? 150))
   stationForm.serviceYuan = String(centsToYuan(station.serviceFeeCentsPerKwh ?? 0))
+  stationForm.lossPercent = String(station.lossPercent ?? 0)
   stationForm.periods = defaultPeriods()
   stationOpen.value = true
   if (stationForm.tariffMode === 'tou') {
@@ -118,6 +129,7 @@ async function openEdit(station: Station): Promise<void> {
       const cfg = await stationApi.tariffs(station.id)
       stationForm.priceYuan = String(centsToYuan(cfg.priceCentsPerKwh))
       stationForm.serviceYuan = String(centsToYuan(cfg.serviceFeeCentsPerKwh))
+      stationForm.lossPercent = String(cfg.lossPercent ?? 0)
       stationForm.periods = cfg.periods.map((p) => ({
         name: p.name,
         start: p.start,
@@ -209,8 +221,13 @@ function buildStationPayload(): StationPayload | null {
   }
   const price = Number(stationForm.priceYuan)
   const service = Number(stationForm.serviceYuan)
+  const loss = Number(stationForm.lossPercent)
   if (!Number.isFinite(price) || price < 0 || !Number.isFinite(service) || service < 0) {
     showToast('电价与服务费需为有效数字')
+    return null
+  }
+  if (!Number.isFinite(loss) || loss < 0 || loss > 100) {
+    showToast('损耗率需在 0 - 100 之间')
     return null
   }
   let periods: TariffPeriodInput[] = []
@@ -236,6 +253,7 @@ function buildStationPayload(): StationPayload | null {
     settlementTimeoutHours: numbers[3],
     priceCentsPerKwh: yuanToCents(price),
     serviceFeeCentsPerKwh: yuanToCents(service),
+    lossPercent: loss,
     tariffMode: stationForm.tariffMode,
     periods,
   }
@@ -399,7 +417,10 @@ onMounted(load)
         >
           <template #value>
             <div class="col station-value">
-              <span class="muted">{{ station.tariffMode === 'tou' ? '分时' : '单一' }} ¥{{ centsToYuan(station.priceCentsPerKwh ?? 150).toFixed(2) }}/度</span>
+              <span class="muted">
+                {{ station.tariffMode === 'tou' ? '分时' : '单一' }} ¥{{ centsToYuan(currentPrice(station)).toFixed(2) }}/度<template v-if="station.tariffMode === 'tou'">（{{ station.currentPeriodName || '当前' }}）</template>
+              </span>
+              <span class="muted">损耗 {{ station.lossPercent ?? 0 }}%</span>
               <span class="muted">默认 {{ station.defaultStartTime || '--' }} 启动</span>
             </div>
           </template>
@@ -446,6 +467,10 @@ onMounted(load)
           :label="stationForm.tariffMode === 'tou' ? '默认服务费(元/度)' : '服务费(元/度)'"
           type="number"
         />
+        <Field v-model="stationForm.lossPercent" label="损耗率(%)" type="number" placeholder="0" />
+        <div class="muted tariff-hint">
+          计费电量 = 表计电量 × (1 + 损耗率)，电费与服务费均按计费电量计算。
+        </div>
         <template v-if="stationForm.tariffMode === 'tou'">
           <div class="muted tariff-hint">
             分时按各时段分别计费；时段必须覆盖全天、不可重叠或留空。默认电价仅用于无上报轨迹的兜底。

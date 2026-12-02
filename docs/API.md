@@ -49,12 +49,13 @@
 
 - `GET /api/stations?keyword=`；keyword 按场站名称、地址、地区、所属租户名模糊过滤（权限范围不变）。
 - `GET|POST /api/stations`；POST body：
-  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,tariffMode:"flat",periods:[]}`
+  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",periods:[]}`
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
   - 资费：`tariffMode` 为 `flat`（单一电价）或 `tou`（分时电价）；`priceCentsPerKwh` 为电费单价、`serviceFeeCentsPerKwh` 为服务费单价，单位均为**分/度**整数。
-  - `tou` 模式必须传 `periods`：`[{name:"峰",start:"08:00",end:"22:00",priceCentsPerKwh:150,serviceCentsPerKwh:50}]`。所有时段合起来必须严格覆盖全天 24 小时，无缝隙、无重叠，否则返回 400。`start==end` 视为空时段。
+  - 损耗：`lossPercent` 为百分比（0–100，可一位小数，默认 0）。**计费电量 = 表计电量 × (1 + lossPercent/100)**，四舍五入到 Wh；电费与服务费均按计费电量计算。
+  - `tou` 模式必须传 `periods`：`[{name:"峰",start:"08:00",end:"22:00",priceCentsPerKwh:150,serviceCentsPerKwh:50}]`。所有时段合起来必须严格覆盖全天 24 小时，无缝隙、无重叠，否则返回 400。`start==end` 视为空时段；结束时间允许 `24:00` 表示当天结束，`XX:59` 结束视为覆盖到该分钟结束（与下一段 `XX+1:00` 衔接）。
 - `PUT /api/stations/{id}`（同上字段）
-- `GET /api/stations/{id}/tariffs` → `{tariffMode,priceCentsPerKwh,serviceFeeCentsPerKwh,periods:[{id,name,start,end,priceCentsPerKwh,serviceCentsPerKwh}]}`，用于编辑回填及用户查看分时价格。
+- `GET /api/stations/{id}/tariffs` → `{tariffMode,priceCentsPerKwh,serviceFeeCentsPerKwh,lossPercent,periods:[{id,name,start,end,priceCentsPerKwh,serviceCentsPerKwh}]}`；分时模式额外返回 `currentPriceCentsPerKwh`、`currentServiceFeeCentsPerKwh`、`currentPeriodName`（按北京时间匹配当前时段）。用于编辑回填及用户查看分时价格。
 - `GET /api/piles?keyword=`；keyword 按桩编号、所属场站名、所属租户名模糊过滤。
 - `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 16 位 = 场站 `areaCode`(6) + 全局流水(10，补 0)；枪编号 18 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
@@ -79,7 +80,7 @@
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：各时段电量与费用，`mode` 为 `flat`/`tou`/`flat_fallback`）。
+- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
@@ -93,8 +94,8 @@
 
 ## 用户端
 
-- `GET /api/stations` → 本租户场站（含枪状态、`tariffMode`、`priceCentsPerKwh`、`serviceFeeCentsPerKwh`）
-- `GET /api/stations/{id}/tariffs` → 场站资费（分时模式返回各时段单价）
+- `GET /api/stations` → 本租户场站（含枪状态、`tariffMode`、`priceCentsPerKwh`、`serviceFeeCentsPerKwh`、`lossPercent`；分时模式额外返回当前时段 `currentPriceCentsPerKwh`/`currentServiceFeeCentsPerKwh`/`currentPeriodName`）
+- `GET /api/stations/{id}/tariffs` → 场站资费（含损耗率；分时模式返回各时段单价及当前时段价格）
 - `GET /api/my/wallet`（当前租户），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`、`name`、`phone`），`GET /api/my/ledgers`（当前租户，含 `name`/`phone` 与经办人 `operatorName`/`operatorPhone`）
 - `GET /api/my/orders`，`GET /api/my/reservations`（与 `/api/orders`、`/api/reservations` 等价，自动按当前用户过滤；订单含电费/服务费/结算明细）
 - `GET /api/gun/by-token?token=` → 扫码后按枪令牌定位枪，返回枪编号/场站/状态/当前钱包余额（自动锁定本租户）
@@ -116,7 +117,7 @@
 9. **退款**：仅退当前余额；存在 `charging` / `pending_settle` 订单或 `pending` / `active` 预约时拒绝；已结算订单不拦截。
 10. **结算**：设备上报结束后超过 `settlementTimeoutHours`（默认 24h）自动按最后上报数据结算。
 11. **通知**：SMTP 租户级配置，异步发送，事件包括预约提醒、启动成功/失败、充电完成、余额预警、充值/退款到账。
-12. **充电资费**：结算金额 = 电费 + 服务费。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。服务费按相同电量另计并加收。费用（分）= 电量（Wh）× 单价（分/度）÷ 1000（整数截断）；无有效快照的老订单回退到统一单价，避免漏算。结算明细写入 `tariff_detail`，订单与用户端均展示电费、服务费和分段明细。
+12. **充电资费**：结算金额 = 电费 + 服务费。场站可配置损耗率 `lossPercent`，**计费电量 = 表计电量 × (1 + 损耗率)**（四舍五入到 Wh），电费和服务费均按计费电量计算。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，每段差值同样先放大损耗再计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。费用（分）= 计费电量（Wh）× 单价（分/度）÷ 1000（整数截断）；无有效快照的老订单回退到统一单价，避免漏算。结算明细写入 `tariff_detail`，含表计电量、计费电量、损耗率及各段计费电量；订单与用户端均展示电费、服务费和分段明细。
 
 ## 设备侧（非 HTTP）
 

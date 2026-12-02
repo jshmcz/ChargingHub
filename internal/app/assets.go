@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Station struct {
@@ -21,6 +22,7 @@ type Station struct {
 	SettlementTimeoutHrs int64
 	PriceCentsPerKWh     int64
 	ServiceFeeCentsPerKWh int64
+	LossPercent          float64
 	TariffMode           string
 	Status               string
 }
@@ -44,9 +46,10 @@ type stationReq struct {
 	StopThresholdCents   int64  `json:"stopThresholdCents"`
 	WarnThresholdCents   int64  `json:"warnThresholdCents"`
 	SettlementTimeoutHrs int64  `json:"settlementTimeoutHours"`
-	PriceCentsPerKWh     int64  `json:"priceCentsPerKwh"`
-	ServiceFeeCentsPerKWh int64  `json:"serviceFeeCentsPerKwh"`
-	TariffMode           string `json:"tariffMode"`
+	PriceCentsPerKWh      int64   `json:"priceCentsPerKwh"`
+	ServiceFeeCentsPerKWh int64   `json:"serviceFeeCentsPerKwh"`
+	LossPercent           float64 `json:"lossPercent"`
+	TariffMode            string  `json:"tariffMode"`
 	Periods              []tariffPeriodReq `json:"periods"`
 	Status               string `json:"status"`
 }
@@ -76,6 +79,12 @@ func normalizeStation(req *stationReq) {
 	}
 	if req.ServiceFeeCentsPerKWh < 0 {
 		req.ServiceFeeCentsPerKWh = 0
+	}
+	if req.LossPercent < 0 {
+		req.LossPercent = 0
+	}
+	if req.LossPercent > 100 {
+		req.LossPercent = 100
 	}
 	if req.Status == "" {
 		req.Status = "active"
@@ -151,9 +160,9 @@ func (a *App) savePeriods(stationID int64, periods []tariffPeriodReq) error {
 func (a *App) getStation(id, tenantID int64) (Station, error) {
 	var st Station
 	err := a.DB.QueryRow(`SELECT id,tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,stop_threshold_cents,
-		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
+		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
 		Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.TariffMode, &st.Status)
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.LossPercent, &st.TariffMode, &st.Status)
 	return st, err
 }
 
@@ -161,7 +170,7 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT st.id,st.tenant_id,st.name,st.address,st.area_code,st.area_name,st.default_start_time,st.start_threshold_cents,st.stop_threshold_cents,
-		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.tariff_mode,st.status,COALESCE(t.name,'')
+		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.loss_percent,st.tariff_mode,st.status,COALESCE(t.name,'')
 		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -184,12 +193,23 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 		var st Station
 		var tenantName string
 		if err = rows.Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.TariffMode, &st.Status, &tenantName); err != nil {
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.LossPercent, &st.TariffMode, &st.Status, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
 		m := stationMap(st)
 		m["tenantName"] = tenantName
+		// 分时场站额外返回当前时段实际执行的价格，便于列表直接展示。
+		if st.TariffMode == "tou" {
+			if periods, e := loadPeriods(a.DB, st.ID); e == nil && len(periods) > 0 {
+				cnNow := time.Now().In(time.FixedZone("CST", 8*3600))
+				if p := periodAt(cnNow, periods); p != nil {
+					m["currentPriceCentsPerKwh"] = p.PriceCentsPerKWh
+					m["currentServiceFeeCentsPerKwh"] = p.ServiceCentsPerKWh
+					m["currentPeriodName"] = p.Name
+				}
+			}
+		}
 		out = append(out, m)
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -202,7 +222,7 @@ func stationMap(st Station) map[string]any {
 		"defaultStartTime": st.DefaultStartTime, "startThresholdCents": st.StartThresholdCents,
 		"stopThresholdCents": st.StopThresholdCents, "warnThresholdCents": st.WarnThresholdCents,
 		"settlementTimeoutHours": st.SettlementTimeoutHrs, "priceCentsPerKwh": st.PriceCentsPerKWh,
-		"serviceFeeCentsPerKwh": st.ServiceFeeCentsPerKWh, "tariffMode": st.TariffMode,
+		"serviceFeeCentsPerKwh": st.ServiceFeeCentsPerKWh, "lossPercent": st.LossPercent, "tariffMode": st.TariffMode,
 		"status": st.Status,
 	}
 }
@@ -235,10 +255,10 @@ func (a *App) createStation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := tx.Exec(`INSERT INTO stations(tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,
-		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode,status,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
+		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
 		req.StartThresholdCents, req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs,
-		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, now())
+		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, now())
 	if err != nil {
 		_ = tx.Rollback()
 		writeErr(w, err)
@@ -293,16 +313,16 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 	}
 	if current(r).Role == "super" {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,tariff_mode=?,status=?
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,status=?
 			WHERE id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, id)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, id)
 	} else {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,tariff_mode=?,status=?
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,status=?
 			WHERE id=? AND tenant_id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.TariffMode, req.Status, id, current(r).TenantID)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, id, current(r).TenantID)
 	}
 	if err != nil {
 		_ = tx.Rollback()
@@ -601,9 +621,10 @@ func (a *App) getStationTariffs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var price, svc int64
+	var loss float64
 	var mode string
-	if err = a.DB.QueryRow(`SELECT price_cents_per_kwh,service_fee_cents_per_kwh,tariff_mode FROM stations WHERE id=?`, id).
-		Scan(&price, &svc, &mode); err != nil {
+	if err = a.DB.QueryRow(`SELECT price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode FROM stations WHERE id=?`, id).
+		Scan(&price, &svc, &loss, &mode); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -619,7 +640,17 @@ func (a *App) getStationTariffs(w http.ResponseWriter, r *http.Request) {
 			"priceCentsPerKwh": p.PriceCentsPerKWh, "serviceCentsPerKwh": p.ServiceCentsPerKWh,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"tariffMode": mode, "priceCentsPerKwh": price, "serviceFeeCentsPerKwh": svc, "periods": out,
-	})
+	res := map[string]any{
+		"tariffMode": mode, "priceCentsPerKwh": price, "serviceFeeCentsPerKwh": svc,
+		"lossPercent": loss, "periods": out,
+	}
+	if mode == "tou" && len(periods) > 0 {
+		cnNow := time.Now().In(time.FixedZone("CST", 8*3600))
+		if p := periodAt(cnNow, periods); p != nil {
+			res["currentPriceCentsPerKwh"] = p.PriceCentsPerKWh
+			res["currentServiceFeeCentsPerKwh"] = p.ServiceCentsPerKWh
+			res["currentPeriodName"] = p.Name
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
 }

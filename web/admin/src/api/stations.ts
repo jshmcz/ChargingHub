@@ -22,6 +22,7 @@ export interface StationInput {
   settlementTimeoutHours: number
   priceCentsPerKwh?: number
   serviceFeeCentsPerKwh?: number
+  lossPercent?: number
   tariffMode?: 'flat' | 'tou'
   periods?: TariffPeriodInput[]
 }
@@ -30,6 +31,10 @@ export interface StationTariffs {
   tariffMode: 'flat' | 'tou'
   priceCentsPerKwh: number
   serviceFeeCentsPerKwh: number
+  lossPercent?: number
+  currentPriceCentsPerKwh?: number
+  currentServiceFeeCentsPerKwh?: number
+  currentPeriodName?: string
   periods: (TariffPeriodInput & { id: number })[]
 }
 

@@ -25,8 +25,14 @@
         <el-table-column prop="phone" label="手机号" min-width="140" />
         <el-table-column prop="stationName" label="场站" min-width="150" />
         <el-table-column prop="gunCode" label="枪编号" min-width="180" />
-        <el-table-column label="电量(度)" width="100">
-          <template #default="{ row }">{{ row.energyWh ? (row.energyWh / 1000).toFixed(2) : '-' }}</template>
+        <el-table-column label="电量(度)" width="120">
+          <template #default="{ row }">
+            <div>{{ row.energyWh ? (row.energyWh / 1000).toFixed(2) : '-' }}</div>
+            <div v-if="row.lossPercent && row.billedEnergyWh" class="text-muted text-small">计费 {{ (row.billedEnergyWh / 1000).toFixed(2) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="损耗" width="80">
+          <template #default="{ row }">{{ row.lossPercent ? `${row.lossPercent}%` : '-' }}</template>
         </el-table-column>
         <el-table-column label="电费" width="100">
           <template #default="{ row }">{{ row.status === 'settled' ? formatCents(row.energyFeeCents) : '-' }}</template>

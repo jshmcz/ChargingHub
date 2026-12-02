@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "镜像标签，例如 v1.7.1"
+        description: "镜像标签，例如 v1.7.2"
         required: true
-        default: "v1.7.1"
+        default: "v1.7.2"
 
 permissions:
   contents: read

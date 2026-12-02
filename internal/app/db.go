@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS stations (
   settlement_timeout_hours INTEGER NOT NULL DEFAULT 24,
   price_cents_per_kwh INTEGER NOT NULL DEFAULT 150,
   service_fee_cents_per_kwh INTEGER NOT NULL DEFAULT 0,
+  loss_percent REAL NOT NULL DEFAULT 0,
   tariff_mode TEXT NOT NULL DEFAULT 'flat',
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL
@@ -258,6 +259,7 @@ func migrateColumns(db *sql.DB) error {
 		{"piles", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"notifications", "gun_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"stations", "service_fee_cents_per_kwh", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "loss_percent", "REAL NOT NULL DEFAULT 0"},
 		{"stations", "tariff_mode", "TEXT NOT NULL DEFAULT 'flat'"},
 		{"orders", "energy_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "service_fee_cents", "INTEGER NOT NULL DEFAULT 0"},

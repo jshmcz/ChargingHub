@@ -31,6 +31,18 @@ const stationId = computed(() => String(route.params.id ?? ''))
 
 const station = ref<Station | null>(null)
 const periods = ref<StationTariffs['periods']>([])
+const currentPriceCents = computed(() => {
+  const s = station.value
+  if (!s) return 150
+  if (s.tariffMode === 'tou' && s.currentPriceCentsPerKwh !== undefined) return s.currentPriceCentsPerKwh
+  return s.priceCentsPerKwh ?? 150
+})
+const currentServiceCents = computed(() => {
+  const s = station.value
+  if (!s) return 0
+  if (s.tariffMode === 'tou' && s.currentServiceFeeCentsPerKwh !== undefined) return s.currentServiceFeeCentsPerKwh
+  return s.serviceFeeCentsPerKwh ?? 0
+})
 const guns = ref<Gun[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
@@ -137,8 +149,9 @@ onMounted(load)
         <Cell title="计费方式" :value="station?.tariffMode === 'tou' ? '分时电价' : '单一电价'" />
         <Cell
           title="电费 / 服务费"
-          :value="`¥${centsToYuan(station?.priceCentsPerKwh ?? 150).toFixed(2)} / ¥${centsToYuan(station?.serviceFeeCentsPerKwh ?? 0).toFixed(2)} 元/度`"
+          :value="`¥${centsToYuan(currentPriceCents).toFixed(2)} / ¥${centsToYuan(currentServiceCents).toFixed(2)} 元/度`"
         />
+        <Cell v-if="station?.lossPercent" title="损耗率" :value="`${station.lossPercent}%`" />
         <template v-if="station?.tariffMode === 'tou' && periods.length">
           <Cell
             v-for="p in periods"

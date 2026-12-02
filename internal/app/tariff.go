@@ -3,6 +3,7 @@ package app
 import (
 	"database/sql"
 	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,10 @@ type ChargeBreakdown struct {
 	ServiceFeeCents int64             `json:"serviceFeeCents"`
 	Mode            string            `json:"mode"`
 	Segments        []ChargeSegment   `json:"segments,omitempty"`
+	MeteredEnergyWh int64             `json:"meteredEnergyWh"`
+	BilledEnergyWh  int64             `json:"billedEnergyWh"`
+	LossPercent     float64           `json:"lossPercent"`
+	LossEnergyWh    int64             `json:"lossEnergyWh"`
 }
 
 // ChargeSegment 单个计费段的明细。
@@ -32,9 +37,10 @@ type ChargeSegment struct {
 	Period    string `json:"period"`
 	From      string `json:"from"`
 	To        string `json:"to"`
-	EnergyWh  int64  `json:"energyWh"`
-	EnergyFee int64  `json:"energyFeeCents"`
-	ServiceFee int64 `json:"serviceFeeCents"`
+	EnergyWh       int64  `json:"energyWh"`
+	BilledEnergyWh int64  `json:"billedEnergyWh"`
+	EnergyFee      int64  `json:"energyFeeCents"`
+	ServiceFee     int64  `json:"serviceFeeCents"`
 }
 
 // parseHHMM 把 "HH:MM" 转成当天分钟数；解析失败返回 -1。
@@ -145,14 +151,33 @@ func loadSnapshots(db *sql.DB, orderID int64) ([]Snapshot, error) {
 	return out, rows.Err()
 }
 
+// billedWh 按场站损耗百分比把表计电量放大为计费电量，四舍五入到 Wh。
+// lossPercent 为百分数（如 5 表示 5%），负数按 0 处理。
+func billedWh(meteredWh int64, lossPercent float64) int64 {
+	if meteredWh <= 0 {
+		return 0
+	}
+	if lossPercent <= 0 {
+		return meteredWh
+	}
+	return int64(math.Round(float64(meteredWh) * (1 + lossPercent/100)))
+}
+
 // calcCharge 计算一笔订单的费用。
 // mode: "flat" 用统一电价；"tou" 用分时资费+快照。
-// energyWh 为总电量，defPrice/defService 为场站默认电价与默认服务费（分/度）。
-func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, defPrice, defService int64) (ChargeBreakdown, error) {
-	bd := ChargeBreakdown{Mode: mode, Segments: make([]ChargeSegment, 0)}
+// energyWh 为设备表计总电量，defPrice/defService 为场站默认电价与默认服务费（分/度）。
+// lossPercent 为场站损耗百分比，计费电量 = 表计电量 × (1 + 损耗%)。
+func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, defPrice, defService int64, lossPercent float64) (ChargeBreakdown, error) {
+	bd := ChargeBreakdown{
+		Mode: mode, Segments: make([]ChargeSegment, 0),
+		MeteredEnergyWh: energyWh,
+		BilledEnergyWh:  billedWh(energyWh, lossPercent),
+		LossPercent:     lossPercent,
+	}
+	bd.LossEnergyWh = bd.BilledEnergyWh - bd.MeteredEnergyWh
 	if mode != "tou" {
-		bd.EnergyFeeCents = energyWh * defPrice / 1000
-		bd.ServiceFeeCents = energyWh * defService / 1000
+		bd.EnergyFeeCents = bd.BilledEnergyWh * defPrice / 1000
+		bd.ServiceFeeCents = bd.BilledEnergyWh * defService / 1000
 		return bd, nil
 	}
 
@@ -167,8 +192,8 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 
 	// 没有有效快照（老订单/设备未上报轨迹）时回退到统一电价，避免漏算。
 	if len(snaps) < 2 {
-		bd.EnergyFeeCents = energyWh * defPrice / 1000
-		bd.ServiceFeeCents = energyWh * defService / 1000
+		bd.EnergyFeeCents = bd.BilledEnergyWh * defPrice / 1000
+		bd.ServiceFeeCents = bd.BilledEnergyWh * defService / 1000
 		bd.Mode = "flat_fallback"
 		return bd, nil
 	}
@@ -185,28 +210,30 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 		if p != nil {
 			price, svc, name = p.PriceCentsPerKWh, p.ServiceCentsPerKWh, p.Name
 		}
-		ef := delta * price / 1000
-		sf := delta * svc / 1000
+		billedDelta := billedWh(delta, lossPercent)
+		ef := billedDelta * price / 1000
+		sf := billedDelta * svc / 1000
 		bd.EnergyFeeCents += ef
 		bd.ServiceFeeCents += sf
 		bd.Segments = append(bd.Segments, ChargeSegment{
 			Period: name,
 			From:   snaps[i-1].At.Format("01-02 15:04"),
 			To:     snaps[i].At.Format("01-02 15:04"),
-			EnergyWh: delta, EnergyFee: ef, ServiceFee: sf,
+			EnergyWh: delta, BilledEnergyWh: billedDelta, EnergyFee: ef, ServiceFee: sf,
 		})
 	}
 	// 若快照累计值与总电量不一致（如最后一段未上报），补差额到默认电价，确保不漏扣。
 	covered := snaps[len(snaps)-1].CumulativeWh - base
 	if energyWh > covered {
 		gap := energyWh - covered
-		ef := gap * defPrice / 1000
-		sf := gap * defService / 1000
+		billedGap := billedWh(gap, lossPercent)
+		ef := billedGap * defPrice / 1000
+		sf := billedGap * defService / 1000
 		bd.EnergyFeeCents += ef
 		bd.ServiceFeeCents += sf
 		bd.Segments = append(bd.Segments, ChargeSegment{
 			Period: "默认", From: snaps[len(snaps)-1].At.Format("01-02 15:04"), To: "结算",
-			EnergyWh: gap, EnergyFee: ef, ServiceFee: sf,
+			EnergyWh: gap, BilledEnergyWh: billedGap, EnergyFee: ef, ServiceFee: sf,
 		})
 	}
 	return bd, nil

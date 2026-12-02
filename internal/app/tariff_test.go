@@ -73,7 +73,7 @@ func TestCalcChargeFlat(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
 	// 单一模式：5000Wh × 150分/度 = 750分；服务费 5000×50/1000=250分
-	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50)
+	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestCalcChargeTouWithSnapshots(t *testing.T) {
 		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, s.at, s.wh)
 	}
 	// 总电量 8000Wh
-	bd, err := calcCharge(db, 1, 1, 8000, "tou", 150, 50)
+	bd, err := calcCharge(db, 1, 1, 8000, "tou", 150, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,12 +127,68 @@ func TestCalcChargeTouFallbackNoSnapshots(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
 	// 分时模式但无快照 → 回退到统一电价
-	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50)
+	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bd.Mode != "flat_fallback" || bd.EnergyFeeCents != 750 || bd.ServiceFeeCents != 250 {
 		t.Fatalf("fallback: %+v", bd)
+	}
+}
+
+func TestBilledWh(t *testing.T) {
+	cases := []struct {
+		metered int64
+		loss    float64
+		want    int64
+	}{
+		{5000, 0, 5000},
+		{5000, 5, 5250},
+		{1000, 2.5, 1025},
+		{1001, 5, 1051}, // 1051.05 四舍五入
+		{5000, -1, 5000},
+		{0, 10, 0},
+	}
+	for _, c := range cases {
+		if got := billedWh(c.metered, c.loss); got != c.want {
+			t.Errorf("billedWh(%d,%v)=%d want %d", c.metered, c.loss, got, c.want)
+		}
+	}
+}
+
+func TestCalcChargeFlatWithLoss(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	// 表计 5000Wh，损耗 5% → 计费 5250Wh
+	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bd.MeteredEnergyWh != 5000 || bd.BilledEnergyWh != 5250 || bd.LossEnergyWh != 250 || bd.LossPercent != 5 {
+		t.Fatalf("loss fields wrong: %+v", bd)
+	}
+	if bd.EnergyFeeCents != 5250*150/1000 || bd.ServiceFeeCents != 5250*50/1000 {
+		t.Fatalf("loss charge wrong: %+v", bd)
+	}
+}
+
+func TestCalcChargeTouWithLoss(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
+		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z')`)
+	_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES
+		(1,'2026-01-01T10:00:00+08:00',0),(1,'2026-01-01T11:00:00+08:00',3000)`)
+	// 差值 3000Wh，损耗 10% → 每段计费 3300Wh；电费 660，服务费 330
+	bd, err := calcCharge(db, 1, 1, 3000, "tou", 150, 50, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bd.BilledEnergyWh != 3300 || bd.EnergyFeeCents != 660 || bd.ServiceFeeCents != 330 {
+		t.Fatalf("tou loss charge wrong: %+v", bd)
+	}
+	if len(bd.Segments) != 1 || bd.Segments[0].BilledEnergyWh != 3300 || bd.Segments[0].EnergyWh != 3000 {
+		t.Fatalf("segment loss wrong: %+v", bd.Segments)
 	}
 }
 
@@ -144,7 +200,7 @@ func TestCalcChargeTouGapFills(t *testing.T) {
 	_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES
 		(1,'2026-01-01T10:00:00+08:00',0),(1,'2026-01-01T11:00:00+08:00',3000)`)
 	// 总电量 5000，但快照只覆盖 3000，剩余 2000 应按默认电价 150/服务费50 补齐
-	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50)
+	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,11 +34,20 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="电费(元/度)" width="110">
-          <template #default="{ row }">{{ centsToYuan(row.priceCentsPerKwh).toFixed(2) }}</template>
+        <el-table-column label="电费(元/度)" width="130">
+          <template #default="{ row }">
+            <div>{{ centsToYuan(row.tariffMode === 'tou' && row.currentPriceCentsPerKwh !== undefined ? row.currentPriceCentsPerKwh : row.priceCentsPerKwh).toFixed(2) }}</div>
+            <div v-if="row.tariffMode === 'tou'" class="text-muted text-small">当前{{ row.currentPeriodName || '默认' }}</div>
+          </template>
         </el-table-column>
-        <el-table-column label="服务费(元/度)" width="120">
-          <template #default="{ row }">{{ centsToYuan(row.serviceFeeCentsPerKwh).toFixed(2) }}</template>
+        <el-table-column label="服务费(元/度)" width="130">
+          <template #default="{ row }">
+            <div>{{ centsToYuan(row.tariffMode === 'tou' && row.currentServiceFeeCentsPerKwh !== undefined ? row.currentServiceFeeCentsPerKwh : row.serviceFeeCentsPerKwh).toFixed(2) }}</div>
+            <div v-if="row.tariffMode === 'tou'" class="text-muted text-small">当前{{ row.currentPeriodName || '默认' }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="损耗率" width="80">
+          <template #default="{ row }">{{ row.lossPercent ? `${row.lossPercent}%` : '-' }}</template>
         </el-table-column>
         <el-table-column prop="defaultStartTime" label="默认启动" width="100" />
         <el-table-column v-if="auth.isStaff" label="操作" width="100" fixed="right">
@@ -140,6 +149,15 @@
             <el-form-item :label="form.tariffMode === 'tou' ? '默认服务费(元/度)' : '服务费(元/度)'">
               <el-input-number v-model="form.serviceYuan" :min="0" :precision="2" :step="0.1" style="width: 100%" />
             </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="16">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="损耗率(%)">
+              <el-input-number v-model="form.lossPercent" :min="0" :max="100" :precision="1" :step="1" style="width: 100%" />
+            </el-form-item>
+            <div class="tariff-hint">计费电量 = 表计电量 × (1 + 损耗率)，电费与服务费均按计费电量计算。</div>
           </el-col>
         </el-row>
 
@@ -287,6 +305,7 @@ const form = reactive({
   tariffMode: 'flat' as 'flat' | 'tou',
   priceYuan: 1.5,
   serviceYuan: 0,
+  lossPercent: 0,
   periods: [] as PeriodForm[],
 })
 
@@ -344,7 +363,7 @@ function openCreate() {
     tenantId: tenants.value[0]?.id || 0,
     name: '', address: '', areaCodes: [], defaultStartTime: '22:00',
     settlementTimeoutHours: 24, startYuan: 50, stopYuan: 20, warnYuan: 30,
-    tariffMode: 'flat', priceYuan: 1.5, serviceYuan: 0,
+    tariffMode: 'flat', priceYuan: 1.5, serviceYuan: 0, lossPercent: 0,
     periods: defaultPeriods(),
   })
   dialogVisible.value = true
@@ -364,6 +383,7 @@ async function openEdit(row: Station) {
     tariffMode: row.tariffMode === 'tou' ? 'tou' : 'flat',
     priceYuan: centsToYuan(row.priceCentsPerKwh ?? 150),
     serviceYuan: centsToYuan(row.serviceFeeCentsPerKwh ?? 0),
+    lossPercent: row.lossPercent ?? 0,
     periods: defaultPeriods(),
   })
   if (form.tariffMode === 'tou') {
@@ -371,6 +391,7 @@ async function openEdit(row: Station) {
       const cfg = await stationsApi.tariffs(row.id)
       form.priceYuan = centsToYuan(cfg.priceCentsPerKwh)
       form.serviceYuan = centsToYuan(cfg.serviceFeeCentsPerKwh)
+      form.lossPercent = cfg.lossPercent ?? 0
       form.periods = cfg.periods.map((p) => ({
         name: p.name, start: p.start, end: p.end,
         priceYuan: centsToYuan(p.priceCentsPerKwh), serviceYuan: centsToYuan(p.serviceCentsPerKwh),
@@ -410,6 +431,7 @@ async function save() {
     warnThresholdCents: yuanToCents(form.warnYuan),
     priceCentsPerKwh: yuanToCents(form.priceYuan),
     serviceFeeCentsPerKwh: yuanToCents(form.serviceYuan),
+    lossPercent: form.lossPercent,
     tariffMode: form.tariffMode,
     periods,
   }

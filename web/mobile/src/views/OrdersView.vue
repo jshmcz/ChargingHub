@@ -55,7 +55,9 @@ onMounted(load)
                 <div class="col order-label">
                   <span>开始：{{ formatTime(item.startTime || item.createdAt) }}</span>
                   <span v-if="item.endTime">结束：{{ formatTime(item.endTime) }}</span>
-                  <span v-if="item.energyWh">电量 {{ formatKwh(item.energyWh) }} 度</span>
+                  <span v-if="item.energyWh">
+                    电量 {{ formatKwh(item.energyWh) }} 度<template v-if="item.billedEnergyWh && item.billedEnergyWh !== item.energyWh">（计费 {{ formatKwh(item.billedEnergyWh) }} 度，损耗 {{ item.lossPercent ?? 0 }}%）</template>
+                  </span>
                   <span v-if="item.status === 'settled'">
                     电费 ¥{{ formatCents(item.energyFeeCents) }} · 服务费 ¥{{ formatCents(item.serviceFeeCents) }}
                   </span>
@@ -72,7 +74,7 @@ onMounted(load)
               >
                 <span>{{ seg.period }} · {{ seg.from }} ~ {{ seg.to }}</span>
                 <span>
-                  {{ formatKwh(seg.energyWh) }} 度 · ¥{{ formatCents(seg.energyFeeCents + seg.serviceFeeCents) }}
+                  {{ formatKwh(seg.energyWh) }} 度<template v-if="seg.billedEnergyWh && seg.billedEnergyWh !== seg.energyWh"> → 计费 {{ formatKwh(seg.billedEnergyWh) }} 度</template> · ¥{{ formatCents(seg.energyFeeCents + seg.serviceFeeCents) }}
                 </span>
               </div>
             </CollapseItem>
