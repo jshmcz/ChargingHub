@@ -69,16 +69,18 @@ func (a *App) nextPileSeq() (int64, error) {
 	return seq, nil
 }
 
-// makePileNo 按场站区划码生成 16 位桩编号：6 位区划码 + 10 位流水。
+// makePileNo 按云快充 V1.6 标准生成 14 位桩编号：6 位区划码 + 8 位流水，
+// 正好编码为登录帧中的 7 字节 BCD。
 func makePileNo(areaCode string, seq int64) string {
 	code := areaCode
 	if len(code) != 6 {
 		code = "000000"
 	}
-	return code + fmt.Sprintf("%010d", seq)
+	return code + fmt.Sprintf("%08d", seq%100000000)
 }
 
-// makeGunCode 生成 18 位枪编号：16 位桩编号 + 2 位枪序号（从 01 开始）。
+// makeGunCode 生成 16 位枪编号：14 位桩编号 + 2 位枪序号（从 01 开始）。
+// 协议帧中的「枪号」为 1 字节 BCD，取这里末 2 位。
 func makeGunCode(pileNo string, gunNo int) string {
 	return fmt.Sprintf("%s%02d", pileNo, gunNo)
 }

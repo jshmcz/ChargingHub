@@ -16,8 +16,6 @@ import {
   Search,
   Switch,
   Tag,
-  showConfirmDialog,
-  showDialog,
   showToast,
 } from 'vant'
 import { stationApi } from '@/api/stations'
@@ -357,27 +355,6 @@ async function togglePileNotify(pile: Pile, value: boolean): Promise<void> {
   }
 }
 
-async function regenerateSecret(pile: Pile): Promise<void> {
-  try {
-    await showConfirmDialog({
-      title: '重置设备密钥',
-      message: '重置后旧密钥将立即失效，确认继续？',
-      confirmButtonText: '重置',
-    })
-  } catch {
-    return
-  }
-  try {
-    const result = await stationApi.regenerateSecret(pile.id)
-    await showDialog({
-      title: '新的设备密钥',
-      message: result.secret || '重置成功',
-    })
-  } catch {
-    // 统一由 request.ts 提示
-  }
-}
-
 onMounted(load)
 </script>
 
@@ -502,7 +479,7 @@ onMounted(load)
       <div class="pile-area">
         <div class="section-title">新增充电桩</div>
         <Field v-model="pileForm.gunCount" label="枪数量" type="digit" placeholder="1" />
-        <div class="muted" style="padding: 0 16px 8px; font-size: 12px">桩编号按场站区划码自动生成，每把枪自动分配 18 位编号</div>
+        <div class="muted" style="padding: 0 16px 8px; font-size: 12px">桩编号按云快充标准生成 14 位（6 位区划码 + 8 位流水），每把枪 16 位；设备按桩编号接入，无需密钥</div>
         <Cell title="邮件通知" label="关闭后本桩充电事件不发邮件">
           <template #right-icon>
             <Switch v-model="pileForm.notifyEnabled" size="22px" />
@@ -537,12 +514,11 @@ onMounted(load)
               </div>
             </template>
           </Cell>
-          <Cell v-for="pile in stationPiles" :key="`${pile.id}-op`" title="状态与密钥">
+          <Cell v-for="pile in stationPiles" :key="`${pile.id}-op`" title="桩状态">
             <template #label>
               <div class="pile-op">
                 <Field v-model="pileStatusMap[pile.id]" placeholder="输入新状态" />
                 <Button size="mini" type="primary" @click="savePileStatus(pile)">保存</Button>
-                <Button size="mini" plain type="danger" @click="regenerateSecret(pile)">重置密钥</Button>
               </div>
             </template>
           </Cell>

@@ -1,6 +1,6 @@
 services:
   charginghub:
-    image: ghcr.io/jshmcz/charginghub:v1.7.3
+    image: ghcr.io/jshmcz/charginghub:v1.8.0
     container_name: charginghub
     restart: unless-stopped
     ports:

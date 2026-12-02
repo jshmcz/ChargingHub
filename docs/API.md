@@ -58,12 +58,12 @@
 - `GET /api/stations/{id}/tariffs` → `{tariffMode,priceCentsPerKwh,serviceFeeCentsPerKwh,lossPercent,periods:[{id,name,start,end,priceCentsPerKwh,serviceCentsPerKwh}]}`；分时模式额外返回 `currentPriceCentsPerKwh`、`currentServiceFeeCentsPerKwh`、`currentPeriodName`（按北京时间匹配当前时段）。用于编辑回填及用户查看分时价格。
 - `GET /api/piles?keyword=`；keyword 按桩编号、所属场站名、所属租户名模糊过滤。
 - `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
-  - 桩编号 16 位 = 场站 `areaCode`(6) + 全局流水(10，补 0)；枪编号 18 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
-  - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,secret,gunCount,gunCodes[],qrTokens[]}`。
+  - 桩编号 14 位 = 场站 `areaCode`(6) + 全局流水(8，补 0)，对应云快充 V1.6 登录帧的 7 字节 BCD；枪编号 16 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
+  - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,gunCount,gunCodes[],qrTokens[]}`；`secret` 为历史兼容字段，云快充协议不使用，可忽略。
 - `PUT /api/piles/{id}` body `{status? ,notifyEnabled?}` → 可单独改状态或邮件通知开关
-- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(18位)、`qrToken`
+- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`
 - `GET /api/guns/{id}/qrcode` → 该枪二维码 PNG（内容 = 全局域名 + `/m/#/charge?token=<qrToken>`，单个下载；需先配域名）
-- `POST /api/piles/{id}/regenerate-secret`（重置设备密钥）
+- `POST /api/piles/{id}/regenerate-secret`（历史兼容接口；云快充 V1.6 不校验设备密钥，无需调用）
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
@@ -121,7 +121,9 @@
 
 ## 设备侧（非 HTTP）
 
-TCP 长连接，平台为服务端。帧头 `0x68`，CRC16（低字节在前）。一期实现：
+按《云快充 V1.6 交互协议》实现，TCP 长连接，端口 8768，详见 [DEVICE_PROTOCOL.md](DEVICE_PROTOCOL.md)。
 
-- 设备登录（deviceNo + secret）、心跳、实时数据上报、远程启停指令、交易记录上报、参数下发。
-- 一期不实现：离线卡同步、并充、OTA 远程升级。
+- 标准帧：0x68 + 数据长度 + 序列号 + 加密标志 + 帧类型 + 消息体 + CRC16（低字节在前，从序列号算起）。
+- 设备登录仅用 7 字节 BCD 桩编号（14 位），**不校验设备密钥**；桩端只需配置平台生成的桩编号。
+- 支持：登录/心跳、计费模型验证与下发（含 48 段分时费率+计损比例）、实时监测、交易记录、远程启停、重启。
+- 暂不实现：BMS 过程帧（静默忽略）、离线卡同步、并充、OTA 远程升级。

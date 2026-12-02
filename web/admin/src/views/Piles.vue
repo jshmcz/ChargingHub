@@ -34,13 +34,9 @@
         <el-table-column label="枪数" width="90">
           <template #default="{ row }">{{ row.guns?.length ?? '-' }}</template>
         </el-table-column>
-        <el-table-column label="设备密钥" min-width="200">
-          <template #default="{ row }">
-            <span class="secret-text">{{ secretVisible[row.id] ? row.secret : '••••••••' }}</span>
-            <el-button link type="primary" size="small" @click="toggleSecret(row)">
-              {{ secretVisible[row.id] ? '隐藏' : '查看' }}
-            </el-button>
-            <el-button link type="primary" size="small" @click="copySecret(row.secret)">复制</el-button>
+        <el-table-column label="接入协议" width="150">
+          <template #default>
+            <el-tag type="success" size="small">云快充 V1.6</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="110">
@@ -66,7 +62,6 @@
             <el-button link type="primary" @click="toggleStatus(row)">
               {{ row.status === 'online' ? '停用' : '启用' }}
             </el-button>
-            <el-button link type="warning" @click="regenerate(row)">重置密钥</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -92,7 +87,7 @@
         <el-form-item label="枪数量" prop="gunCount">
           <el-input-number v-model="form.gunCount" :min="1" :max="32" />
           <div class="text-muted" style="margin-top: 4px; font-size: 12px">
-            桩编号按场站区划码自动生成，每把枪自动分配 18 位编号和二维码
+            桩编号按云快充标准自动生成 14 位（6 位区划码 + 8 位流水），每把枪自动分配 16 位编号和二维码；设备按桩编号接入，无需密钥
           </div>
         </el-form-item>
         <el-form-item label="邮件通知">
@@ -142,7 +137,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
+import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { gunsApi, pilesApi } from '@/api/piles'
 import type { PileInput } from '@/api/piles'
 import type { Gun, Pile, Station } from '@/api/types'
@@ -157,7 +152,6 @@ const keywordFilter = ref('')
 const filterStationId = ref(0)
 const page = ref(1)
 const pageSize = 10
-const secretVisible = ref<Record<number, boolean>>({})
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败'
@@ -210,19 +204,6 @@ function gunStatusText(status: string): string {
   return map[status] || status
 }
 
-function toggleSecret(row: Pile) {
-  secretVisible.value[row.id] = !secretVisible.value[row.id]
-}
-
-async function copySecret(secret: string) {
-  try {
-    await navigator.clipboard.writeText(secret)
-    ElMessage.success('已复制')
-  } catch {
-    ElMessage.warning('复制失败，请手动选择密钥')
-  }
-}
-
 async function toggleStatus(row: Pile) {
   const next = row.status === 'online' ? 'offline' : 'online'
   try {
@@ -239,21 +220,6 @@ async function toggleNotify(row: Pile, enabled: boolean) {
     await pilesApi.updateNotify(row.id, enabled)
     row.notifyEnabled = enabled
     ElMessage.success(enabled ? '已开启邮件通知' : '已关闭邮件通知')
-  } catch (error) {
-    ElMessage.error(errorText(error))
-  }
-}
-
-async function regenerate(row: Pile) {
-  try {
-    await ElMessageBox.confirm('重置后旧密钥立即失效，确认继续？', '提示', { type: 'warning' })
-  } catch {
-    return
-  }
-  try {
-    const result = await pilesApi.regenerateSecret(row.id)
-    row.secret = result.secret
-    ElMessage.success('密钥已重置')
   } catch (error) {
     ElMessage.error(errorText(error))
   }

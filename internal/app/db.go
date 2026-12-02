@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS orders (
   energy_fee_cents INTEGER NOT NULL DEFAULT 0,
   service_fee_cents INTEGER NOT NULL DEFAULT 0,
   tariff_detail TEXT NOT NULL DEFAULT '',
+  trade_no TEXT NOT NULL DEFAULT '',
   last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
@@ -264,6 +265,7 @@ func migrateColumns(db *sql.DB) error {
 		{"orders", "energy_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "service_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "tariff_detail", "TEXT NOT NULL DEFAULT ''"},
+		{"orders", "trade_no", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)
