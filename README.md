@@ -34,9 +34,9 @@ cd web/mobile && npm install && npm run dev
 
 代码推送到 GitHub 后：
 
-1. 推送 `v*` 标签（例如 `git tag v1.7.2 && git push origin v1.7.2`），或在仓库 → Actions → **Build ChargingHub** → **Run workflow**
-2. 手动触发时填写 `image_tag`（例如 `v1.7.2`）→ 点绿色按钮
-3. 编译成功后镜像推送到 `ghcr.io/jshmcz/charginghub:v1.7.2` 和 `:latest`
+1. 推送 `v*` 标签（例如 `git tag v1.7.3 && git push origin v1.7.3`），或在仓库 → Actions → **Build ChargingHub** → **Run workflow**
+2. 手动触发时填写 `image_tag`（例如 `v1.7.3`）→ 点绿色按钮
+3. 编译成功后镜像推送到 `ghcr.io/jshmcz/charginghub:v1.7.3` 和 `:latest`
 
 在服务器/NAS 上：
 

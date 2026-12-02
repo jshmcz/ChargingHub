@@ -188,7 +188,8 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	out := make([]map[string]any, 0)
+	stations := make([]Station, 0)
+	tenantNames := make(map[int64]string)
 	for rows.Next() {
 		var st Station
 		var tenantName string
@@ -197,17 +198,47 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
+		stations = append(stations, st)
+		tenantNames[st.ID] = tenantName
+	}
+	if err = rows.Err(); err != nil {
+		writeErr(w, err)
+		return
+	}
+	// DB 连接池仅 1 个连接：必须先关闭结果集再发起下一条查询，否则会死锁。
+	rows.Close()
+
+	// 一次性加载全部启用时段按场站分组，避免逐场站查询（N+1）。
+	periodsByStation := make(map[int64][]TariffPeriod)
+	prows, err := a.DB.Query(`SELECT station_id,id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh
+		FROM station_tariffs WHERE enabled=1 ORDER BY id`)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	for prows.Next() {
+		var sid int64
+		var p TariffPeriod
+		if err = prows.Scan(&sid, &p.ID, &p.Name, &p.Start, &p.End, &p.PriceCentsPerKWh, &p.ServiceCentsPerKWh); err != nil {
+			prows.Close()
+			writeErr(w, err)
+			return
+		}
+		periodsByStation[sid] = append(periodsByStation[sid], p)
+	}
+	prows.Close()
+
+	out := make([]map[string]any, 0)
+	cnNow := time.Now().In(time.FixedZone("CST", 8*3600))
+	for _, st := range stations {
 		m := stationMap(st)
-		m["tenantName"] = tenantName
+		m["tenantName"] = tenantNames[st.ID]
 		// 分时场站额外返回当前时段实际执行的价格，便于列表直接展示。
 		if st.TariffMode == "tou" {
-			if periods, e := loadPeriods(a.DB, st.ID); e == nil && len(periods) > 0 {
-				cnNow := time.Now().In(time.FixedZone("CST", 8*3600))
-				if p := periodAt(cnNow, periods); p != nil {
-					m["currentPriceCentsPerKwh"] = p.PriceCentsPerKWh
-					m["currentServiceFeeCentsPerKwh"] = p.ServiceCentsPerKWh
-					m["currentPeriodName"] = p.Name
-				}
+			if p := periodAt(cnNow, periodsByStation[st.ID]); p != nil {
+				m["currentPriceCentsPerKwh"] = p.PriceCentsPerKWh
+				m["currentServiceFeeCentsPerKwh"] = p.ServiceCentsPerKWh
+				m["currentPeriodName"] = p.Name
 			}
 		}
 		out = append(out, m)
