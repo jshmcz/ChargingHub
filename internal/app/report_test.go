@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestDashboardStatsNotCappedByListLimit 回归：看板指标必须来自 SQL 聚合，
@@ -17,8 +18,13 @@ func TestDashboardStatsNotCappedByListLimit(t *testing.T) {
 	for i := 1; i <= 600; i++ {
 		seedOrder(t, db, int64(i), 1, 1, 1, 1, 1000, "settled")
 	}
+	// start_at 必须落在「今天」而不是写死日期：看板的 today 指标按本地时区
+	// 的当日零点起算，写死日期的测试一过零点就会失败（today orders=0）。
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Now().In(loc)
+	todayNoon := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc).Format(time.RFC3339)
 	_, _ = db.Exec(`UPDATE orders SET amount_cents=100,energy_wh=1000,start_at=? WHERE id<=600`,
-		"2026-12-08T10:00:00Z")
+		todayNoon)
 
 	a := &App{DB: db}
 	req := httptest.NewRequest(http.MethodGet, "/api/dashboard/stats", nil)

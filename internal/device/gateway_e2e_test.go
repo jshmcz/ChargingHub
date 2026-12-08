@@ -33,7 +33,7 @@ func deviceTestDB(t *testing.T) *sql.DB {
 		`CREATE TABLE reservations(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT NOT NULL DEFAULT 'pending',closed_at TEXT NOT NULL DEFAULT '')`,
 		// 字段的 NOT NULL/DEFAULT 必须与生产 schema 一致：
 		// 否则 Scan 到 NULL 会失败，rows.Next 仍返回 true，导致行被静默跳过。
-		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',energy_final INTEGER NOT NULL DEFAULT 0,last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE energy_snapshots(id INTEGER PRIMARY KEY,order_id INTEGER,at TEXT,cumulative_wh INTEGER)`,
 		`CREATE TABLE device_commands(id INTEGER PRIMARY KEY,device_no TEXT,gun_code TEXT,command TEXT,payload TEXT,trade_no TEXT NOT NULL DEFAULT '',status TEXT,created_at TEXT,acked_at TEXT,expires_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE order_anomalies(id INTEGER PRIMARY KEY,order_id INTEGER,device_no TEXT,reason TEXT,reported_wh INTEGER,booked_wh INTEGER,created_at TEXT)`,
