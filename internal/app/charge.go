@@ -318,7 +318,7 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,o.energy_fee_cents,o.service_fee_cents,o.tariff_detail,
-		st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
+		COALESCE(o.trade_no,''),st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
 	args := []any{}
@@ -347,11 +347,11 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, userID int64
-		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode string
+		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode, tradeNo string
 		var energyWh, amount, energyFee, serviceFee int64
 		var tariffDetail string
 		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &energyFee, &serviceFee, &tariffDetail,
-			&stationName, &phone, &name, &userID, &gunCode); err != nil {
+			&tradeNo, &stationName, &phone, &name, &userID, &gunCode); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -376,7 +376,7 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh,
 			"meteredEnergyWh": meteredWh, "billedEnergyWh": billedWh, "lossPercent": lossPct,
 			"amountCents": amount, "energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
-			"stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
+			"tradeNo": tradeNo, "stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

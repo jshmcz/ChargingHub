@@ -67,6 +67,14 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/smtp", a.requireAuth(tenantAdmin(a.putSMTP)))
 	mux.HandleFunc("GET /api/notifications", a.requireAuth(a.listNotifications))
 
+	// 报表与导出：对账能力的最低要求。
+	mux.HandleFunc("GET /api/dashboard/stats", a.requireAuth(a.dashboardStats))
+	mux.HandleFunc("GET /api/reports/orders", a.requireAuth(a.ordersReport))
+	mux.HandleFunc("GET /api/reports/reconciliation", a.requireAuth(a.reconciliationReport))
+	mux.HandleFunc("GET /api/orders/export", a.requireAuth(a.exportOrders))
+	mux.HandleFunc("GET /api/ledgers/export", a.requireAuth(a.exportLedgers))
+	mux.HandleFunc("GET /api/reports/reconciliation/export", a.requireAuth(a.exportReconciliation))
+
 	mux.HandleFunc("/", a.static())
 
 	return a.cors(mux)

@@ -100,7 +100,7 @@
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（16 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
+- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（16 位枪编号）、`tradeNo`（桩端交易流水号，32 位，与桩屏显示一致，用于人工对账）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
@@ -123,6 +123,26 @@
 - `POST /api/reservations/{id}/cancel`
 - `POST /api/charge/start` body `{gunId}` → `{id,orderId,status}`，立即启动。校验**可用余额** ≥ 场站启动门槛 + 启动预扣额；**充电桩必须在线**（离线桩的启机指令会等桩恢复联网后才补发，可能在用户已离开的车位上凭空开充，因此直接拒绝 409）；桩被停用同样拒绝
 - `POST /api/charge/stop` body `{gunId}` → 停止 charging 中的订单
+
+## 报表与导出
+
+所有接口都按当前角色自动限定数据范围（超管全部 / 租户管理员本租户 / 用户仅本人）。
+日期参数 `from`/`to` 格式 `YYYY-MM-DD`，`to` 含当天。
+
+- `GET /api/dashboard/stats` → 看板聚合指标（**不受列表接口 LIMIT 500 影响**）：
+  `{today:{orders,revenueCents,energyWh,settledOrders}, month:{...}, total:{orders}, running:{chargingOrders,pendingSettleOrders,activeReservations}, devices:{piles,online,offline,pending}, wallet:{totalBalanceCents,frozenCents,userCount}, trend:[{date,orders,revenueCents,energyWh}]}`
+  - `trend` 是近 30 天收入趋势。
+- `GET /api/reports/orders?groupBy=day|user|station&from=&to=` → 订单聚合报表：
+  `{groupBy,label,rows:[{key,orders,energyWh,amountCents,energyFeeCents,serviceFeeCents,settledOrders,chargingOrders,name?,phone?}]}`
+- `GET /api/reports/reconciliation?from=&to=` → 资金对账报表：
+  `{summary:{rechargeCents,refundCents,consumeCents,netCents}, rows:[{userId,name,phone,rechargeCents,refundCents,consumeCents,derivedBalanceCents,balanceCents,frozenCents,diffCents}]}`
+  - **不变量**：钱包余额 = Σ流水金额（充值 - 退款 - 消费）。`diffCents` = 实际余额 - 流水推导余额，非 0 即为账实不符（余额被绕过流水直接改写），需要人工核查。
+- `GET /api/orders/export?from=&to=` → 订单明细 CSV（附件下载）
+- `GET /api/ledgers/export?from=&to=` → 资金流水 CSV（附件下载）
+- `GET /api/reports/reconciliation/export?from=&to=` → 资金对账 CSV（附件下载）
+
+CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、字段按 RFC 4180 转义；
+以 `=` `+` `-` `@` 开头的字段会被加 `'` 前缀，防止 Excel 把内容当公式执行。
 
 ## 业务规则（服务端强制）
 
