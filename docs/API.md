@@ -100,7 +100,7 @@
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（16 位枪编号）、`tradeNo`（桩端交易流水号，32 位，与桩屏显示一致，用于人工对账）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
+- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunId`、`stationId`、`gunCode`（16 位枪编号）、`tradeNo`（桩端交易流水号，32 位，与桩屏显示一致，用于人工对账）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
@@ -156,8 +156,16 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
 6. **编号**：桩号 = 6 位区划码 + 8 位流水 = 14 位；枪号 = 桩号 + 2 位枪序号 = 16 位；设备通信与展示统一用 16 位枪号。
 7. **二维码**：内容 = 全局域名 + `/m/#/charge?token=<随机令牌>`；扫码定位按令牌查库；域名由超管前置配置，改域名后旧码失效。
 8. **断电**：充电中**可用余额** < 场站 `stopThresholdCents`（默认 20 元）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
-9. **退款**：仅退当前余额；存在 `charging` / `pending_settle` 订单或 `pending` / `active` 预约、或钱包有预扣冻结额时拒绝；已结算订单不拦截。
-10. **结算**：设备上报结束后超过 `settlementTimeoutHours`（默认 24h）自动按最后上报数据结算。
+9. **退款**：仅退当前余额，且必须为未闭合订单保留足够的待扣金额。
+   - 钱包有预扣冻结额时拒绝（冻结的钱已被订单占用，退走会导致结算透支）。
+   - 未闭合订单按「预估待扣金额」折算额度：`charging` 与 `pending_settle`（0x3B 已确认终值）按表计电量 × 场站损耗与电价折算；`pending_settle` 但电量未确认（用户刚停止、0x3B 未到）按启动时的预扣额保守估算。
+   - 退款金额超过「余额 − 待扣额度」时拒绝，并在报错中给出可退上限；存在 `pending` / `active` 预约时拒绝；已结算订单不拦截。
+10. **结算**：**订单一结束就进入结算流程，不再等超时**。
+    - 桩端 0x3B 交易记录到达（`energy_final=1`）→ 调度器立即按桩端权威电量结算，用户的钱当场扣、预扣当场冲销。
+    - 用户手动停止后 0x3B 未到 → 等待窗口（`CHARGE_STALE_MINUTES`，默认 30 分钟）内等桩端补报；超时仍未到达则按最后一次遥测电量结算（宁可少收，也不能让订单永远挂着）。
+    - 掉线看门狗收口的订单立即结算。
+    - 结算失败（如透支超限）时订单留在待结算，按指数退避重试（2/4/8/16/32 分钟，封顶 30 分钟），避免每 10 秒刷屏。
+    - 早期实现只对「超过 `settlementTimeoutHours`（默认 24h）」的待结算订单结算，导致用户刚充完电钱不扣、预扣冻结额长期占用可用余额、且「存在未闭合订单」把退款一并挡住 —— 用户被卡住一整天。
 11. **通知**：SMTP 租户级配置，异步发送，事件包括预约提醒、启动成功/失败、充电完成、余额预警、充值/退款到账。
 12. **充电资费**：结算金额 = 电费 + 服务费。场站可配置损耗率 `lossPercent`，**计费电量 = 表计电量 × (1 + 损耗率)**（四舍五入到 Wh），电费和服务费均按计费电量计算。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，每段差值同样先放大损耗再计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。费用（分）= 计费电量（Wh）× 单价（分/度）÷ 1000（整数截断）；无有效快照的老订单回退到统一单价，避免漏算。结算明细写入 `tariff_detail`，含表计电量、计费电量、损耗率及各段计费电量；订单与用户端均展示电费、服务费和分段明细。
 13. **同名时段价格必须一致**：云快充 `0x0A` 计费模型只有尖/峰/平/谷四档费率槽，同名的两段（如早峰+晚峰）若电价或服务费不同，桩屏只能显示其中一档，与平台按时间匹配的账单必然对不上。配置入口因此拒绝同名不同价的时段；同名同价允许（`POST/PUT /api/stations` 返回 400 提示）。
@@ -166,6 +174,8 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
 16. **掉线看门狗**：充电订单超过 `CHARGE_STALE_MINUTES`（默认 30 分钟）没有任何 0x13 遥测上报，即判定为异常结束：订单转待结算、按最后上报电量结算、释放枪并通知用户。不这样处理的话，桩断网或启机未成功时订单会永远停在 `charging` —— 该枪被永久判为占用、订单永远不结算、预扣的余额永远冻结。
 17. **指令有效期**：设备指令带 TTL（启机 10 分钟、停机 2 小时、其它 1 小时），超时未送达的指令在桩恢复联网时不再补发，标记为 `expired`。
 18. **结算幂等**：同一订单只产生一笔消费流水（单号 `CS+订单号`）。命中幂等查询时必须校验流水的 `kind=consume` 且钱包/用户与订单一致，否则拒绝结算（防止客户端用一笔充值占住单号、白嫖充电）。
+19. **租户停用**：`tenants.status != 'active'` 时，该租户用户不能登录（403）、不能启动充电、不能创建预约（409）。停用租户是运营的欠费停服手段，此前 `tenants.status` 只被写不被读，停用形同虚设。
+20. **超管跨租户兜底**：超管可见并操作全部租户的数据 —— 手动结算、取消预约、停止充电均按全租户查询（超管的 `TenantID` 恒为 0，早期一律按 `tenant_id = TenantID` 过滤，导致超管这些操作永远 404）。非超管仍锁定本租户。
 
 ## 设备侧（非 HTTP）
 

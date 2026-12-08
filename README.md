@@ -117,6 +117,6 @@ docker compose up -d
 | `ADMIN_INITIAL_PASSWORD` | 随机生成 | 首次启动创建超管账号时的初始口令。未设置时程序生成随机口令并打印到启动日志（只出现一次），请及时登录修改 |
 | `CORS_ORIGIN` | 空（不限制） | 允许跨域的来源，逗号分隔。留空表示不额外限制 |
 | `ALLOW_INSECURE_SECRET` | `false` | 仅本地开发用：允许使用弱 `SECRET_KEY` 启动 |
-| `CHARGE_STALE_MINUTES` | `30` | 充电订单「无遥测上报」的看门狗时限（分钟）。超时即判定充电异常结束，订单转待结算、释放枪、释放预扣 |
+| `CHARGE_STALE_MINUTES` | `30` | 充电订单「无遥测上报」的看门狗时限（分钟）。超时即判定充电异常结束，订单转待结算、释放枪、释放预扣。同时也是「用户手动停止后等待桩端 0x3B 补报终值」的窗口：超时仍未到达则按最后一次遥测电量结算 |
 | `STATIC_DIR` | `web/admin/dist` | PC 前端静态目录 |
 | `MOBILE_DIR` | `web/mobile/dist` | 手机 H5 静态目录 |
