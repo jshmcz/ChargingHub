@@ -23,7 +23,8 @@ const auth = useAuthStore()
 const loading = ref(false)
 const saving = ref(false)
 const tenants = ref<Tenant[]>([])
-const selectedTenantId = ref('')
+// 租户 ID 后端是 int64，必须用 number。
+const selectedTenantId = ref<number>(0)
 const tenantPopup = ref(false)
 const advancedOpen = ref(false)
 

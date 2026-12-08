@@ -15,16 +15,13 @@ const auth = useAuthStore()
         <span>当前角色</span>
         <Tag type="primary" size="medium">{{ roleText(auth.role) }}</Tag>
       </div>
-      <div class="row-between admin-line">
-        <span>租户 ID</span>
-        <span class="muted ellipsis tenant-id">{{ auth.tenantId || '-' }}</span>
-      </div>
     </div>
 
     <CellGroup inset>
       <Cell title="用户管理" label="查询、创建与编辑用户" icon="friends-o" is-link to="/admin/users" />
       <Cell title="场站管理" label="场站、充电桩与充电枪" icon="shop-o" is-link to="/admin/stations" />
       <Cell title="预约管理" label="查看与取消本租户预约" icon="calendar-o" is-link to="/admin/reservations" />
+      <Cell title="订单管理" label="查询订单与手动结算" icon="orders-o" is-link to="/admin/orders" />
       <Cell title="充值 / 退款" label="钱包余额与现金流水" icon="balance-list-o" is-link to="/admin/wallet" />
       <Cell
         v-if="auth.canConfigSmtp"

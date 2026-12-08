@@ -3,20 +3,21 @@
 export type Role = 'super' | 'tenant_admin' | 'operator' | 'user'
 
 export interface UserInfo {
-  id: string
+  id: number
   phone: string
   email: string
   name: string
   status?: string
   role?: Role
-  tenantId?: string | null
+  tenantId?: number | null
+  tenantName?: string
   balanceCents?: number
 }
 
 export interface LoginResult {
   token: string
   role: Role
-  tenantId: string | null
+  tenantId: number | null
   user: UserInfo
 }
 
@@ -32,30 +33,35 @@ export type GunStatus =
   | string
 
 export interface Gun {
-  id: string
+  id: number
   gunNo?: number | string
   no?: number | string
   name?: string
   gunCode?: string
   qrToken?: string
   status: GunStatus
-  stationId?: string
-  pileId?: string
+  stationId?: number
+  pileId?: number
   deviceNo?: string
+  /** 所属桩是否处于运营启用状态，false 时该枪不可启动充电 */
+  pileEnabled?: boolean
 }
 
 export interface Pile {
-  id: string
-  stationId?: string
+  id: number
+  stationId?: number
   deviceNo?: string
   gunCount?: number
+  /** 设备连通状态，由心跳自动维护：pending 未接入 / online 在线 / offline 离线 */
   status?: string
+  /** 运营启用开关：false 表示该桩已停用，拒绝新的充电启动 */
+  enabled?: boolean
   notifyEnabled?: boolean
   guns?: Gun[]
 }
 
 export interface Station {
-  id: string
+  id: number
   name: string
   address: string
   areaCode?: string
@@ -146,15 +152,15 @@ export interface StationPayload {
 }
 
 export interface PilePayload {
-  stationId: string
+  stationId: number
   gunCount: number
   notifyEnabled?: boolean
 }
 
 export interface Wallet {
-  id?: string
-  userId?: string
-  tenantId?: string
+  id?: number
+  userId?: number
+  tenantId?: number
   tenantName?: string
   name?: string
   phone?: string
@@ -171,8 +177,8 @@ export type LedgerType =
   | string
 
 export interface Ledger {
-  id: string
-  userId?: string
+  id: number
+  userId?: number
   type?: LedgerType
   kind?: LedgerType
   amountCents: number
@@ -184,7 +190,7 @@ export interface Ledger {
   createTime?: string
   name?: string
   phone?: string
-  operatorId?: string
+  operatorId?: number
   operatorName?: string
   operatorPhone?: string
 }
@@ -198,11 +204,11 @@ export type ReservationStatus =
   | string
 
 export interface Reservation {
-  id: string
-  stationId: string
-  gunId: string
+  id: number
+  stationId: number
+  gunId: number
   gunCode?: string
-  userId?: string
+  userId?: number
   name?: string
   phone?: string
   startAt: string
@@ -223,13 +229,13 @@ export type OrderStatus =
   | string
 
 export interface Order {
-  id: string
+  id: number
   orderNo?: string
-  stationId?: string
+  stationId?: number
   stationName?: string
-  gunId?: string
+  gunId?: number
   gunCode?: string
-  userId?: string
+  userId?: number
   name?: string
   phone?: string
   status: OrderStatus
@@ -254,19 +260,25 @@ export interface Order {
 }
 
 export interface Notification {
-  id: string
-  title?: string
-  content?: string
-  type?: string
-  channel?: string
+  id: number
+  /** 事件类型，如 reservation_created / charge_started / settled / recharge */
+  event?: string
+  /** 通知标题 */
+  subject?: string
+  /** 通知正文 */
+  body?: string
   status?: string
+  /** 发送失败时的错误信息 */
+  error?: string
+  name?: string
+  phone?: string
+  gunCode?: string
   sentAt?: string
   createdAt?: string
-  userId?: string
 }
 
 export interface Tenant {
-  id: string
+  id: number
   name: string
   status?: string
   createdAt?: string

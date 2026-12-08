@@ -14,7 +14,7 @@ export const stationApi = {
     return get<Station[]>('/stations', { keyword })
   },
 
-  guns(stationId: string): Promise<Gun[]> {
+  guns(stationId: number): Promise<Gun[]> {
     return get<Gun[]>('/guns', { stationId })
   },
 
@@ -22,12 +22,12 @@ export const stationApi = {
     return post<Station>('/stations', payload)
   },
 
-  update(id: string, payload: StationPayload): Promise<Station> {
+  update(id: number, payload: StationPayload): Promise<Station> {
     return put<Station>(`/stations/${id}`, payload)
   },
 
   /** 读取场站资费配置（计费模式、默认单价、分时段），用于编辑回填 */
-  tariffs(id: string): Promise<StationTariffs> {
+  tariffs(id: number): Promise<StationTariffs> {
     return get<StationTariffs>(`/stations/${id}/tariffs`)
   },
 
@@ -40,15 +40,15 @@ export const stationApi = {
     return post<Pile>('/piles', payload)
   },
 
-  updatePile(id: string, status: string): Promise<Pile> {
-    return put<Pile>(`/piles/${id}`, { status })
+  /**
+   * 启用/停用充电桩（运营态）。
+   * 设备连通状态由心跳自动维护，不能通过本接口设置。
+   */
+  updatePileEnabled(id: number, enabled: boolean): Promise<Pile> {
+    return put<Pile>(`/piles/${id}`, { enabled })
   },
 
-  updatePileNotify(id: string, notifyEnabled: boolean): Promise<Pile> {
+  updatePileNotify(id: number, notifyEnabled: boolean): Promise<Pile> {
     return put<Pile>(`/piles/${id}`, { notifyEnabled })
-  },
-
-  regenerateSecret(id: string): Promise<{ secret: string }> {
-    return post<{ secret: string }>(`/piles/${id}/regenerate-secret`)
   },
 }

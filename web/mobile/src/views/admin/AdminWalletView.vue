@@ -25,8 +25,11 @@ const auth = useAuthStore()
 const users = ref<UserInfo[]>([])
 const wallets = ref<Wallet[]>([])
 const ledgers = ref<Ledger[]>([])
-const selectedUserId = ref('')
+// 用户 ID 后端是 int64，必须用 number；
+// 用 string 存会让下面的 === 比较恒为 false，余额与流水永远显示不出来。
+const selectedUserId = ref<number>(0)
 const userPopup = ref(false)
+const userKeyword = ref('')
 const loading = ref(true)
 const submitting = ref(false)
 
@@ -46,9 +49,20 @@ const selectedWallet = computed<Wallet | null>(() => {
 const amountYuan = computed(() => formatCents(Number(form.amountCents || 0)))
 
 async function loadLedgers(): Promise<void> {
+  // 必须按 userId 精确查询：服务端 keyword 是姓名/手机号模糊匹配，
+  // 用姓名会把同名用户的流水一起查出来。
   ledgers.value = selectedUserId.value
-    ? await walletApi.ledgers(selectedUserId.value)
+    ? await walletApi.ledgers(undefined, selectedUserId.value)
     : []
+}
+
+// 用户选择支持按姓名/手机号模糊查询，不再只能翻全量列表。
+async function searchUsers(): Promise<void> {
+  try {
+    users.value = await adminApi.users(userKeyword.value.trim() || undefined)
+  } catch {
+    // 统一由 request.ts 提示
+  }
 }
 
 async function load(): Promise<void> {
@@ -71,7 +85,7 @@ watch(selectedUserId, () => {
 })
 
 function onUserChange(value: unknown): void {
-  selectedUserId.value = String(value ?? '')
+  selectedUserId.value = Number(value ?? 0) || 0
   userPopup.value = false
 }
 
@@ -195,6 +209,13 @@ onMounted(load)
 
     <Popup v-model:show="userPopup" position="bottom" round>
       <div class="popup-title">选择用户</div>
+      <Field
+        v-model="userKeyword"
+        label="搜索"
+        placeholder="姓名 / 手机号"
+        clearable
+        @update:model-value="searchUsers"
+      />
       <RadioGroup v-model="selectedUserId" class="picker-list" @change="onUserChange">
         <Cell v-for="user in users" :key="user.id" clickable @click="onUserChange(user.id)">
           <template #title>

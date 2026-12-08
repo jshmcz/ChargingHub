@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Button, Cell, CellGroup, NavBar, Tag, showConfirmDialog } from 'vant'
+import { Button, Cell, CellGroup, Field, NavBar, Popup, Tag, showConfirmDialog, showToast } from 'vant'
 import { authApi } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { roleText } from '@/utils/format'
@@ -32,6 +32,43 @@ async function logout(): Promise<void> {
     await router.replace('/login')
   }
 }
+
+// 自助改密：校验原密码，成功后所有会话失效，需跳回登录页重新登录。
+const pwdOpen = ref(false)
+const pwdSaving = ref(false)
+const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
+
+function openPassword(): void {
+  Object.assign(pwdForm, { oldPassword: '', newPassword: '', confirmPassword: '' })
+  pwdOpen.value = true
+}
+
+async function submitPassword(): Promise<void> {
+  if (!pwdForm.oldPassword) {
+    showToast('请输入原密码')
+    return
+  }
+  if (pwdForm.newPassword.length < 6) {
+    showToast('新密码长度至少 6 位')
+    return
+  }
+  if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+    showToast('两次输入的密码不一致')
+    return
+  }
+  pwdSaving.value = true
+  try {
+    await authApi.changePassword(pwdForm.oldPassword, pwdForm.newPassword)
+    showToast({ type: 'success', message: '密码已修改，请重新登录' })
+    pwdOpen.value = false
+    auth.clearAuth()
+    await router.replace('/login')
+  } catch {
+    // 统一由 request.ts 提示
+  } finally {
+    pwdSaving.value = false
+  }
+}
 </script>
 
 <template>
@@ -56,6 +93,7 @@ async function logout(): Promise<void> {
     <CellGroup inset>
       <Cell title="预约记录" icon="calendar-o" is-link to="/reservations" />
       <Cell title="通知记录" icon="bell" is-link to="/notifications" />
+      <Cell title="修改密码" icon="shield-o" is-link @click="openPassword" />
       <Cell v-if="auth.isManager" title="管理入口" icon="setting-o" is-link to="/admin" />
     </CellGroup>
 
@@ -64,6 +102,22 @@ async function logout(): Promise<void> {
         退出登录
       </Button>
     </div>
+
+    <Popup v-model:show="pwdOpen" position="bottom" round>
+      <div class="popup-title">修改密码</div>
+      <div class="popup-form">
+        <Field v-model="pwdForm.oldPassword" label="原密码" type="password" placeholder="请输入原密码" />
+        <Field v-model="pwdForm.newPassword" label="新密码" type="password" placeholder="至少 6 位" />
+        <Field v-model="pwdForm.confirmPassword" label="确认密码" type="password" placeholder="再次输入新密码" />
+      </div>
+      <div class="muted" style="padding: 0 16px 8px; font-size: 12px">
+        修改成功后当前账号的所有登录会话都会失效，需要用新密码重新登录。
+      </div>
+      <div class="form-actions">
+        <Button block @click="pwdOpen = false">取消</Button>
+        <Button block type="primary" :loading="pwdSaving" @click="submitPassword">确定</Button>
+      </div>
+    </Popup>
   </div>
 </template>
 
@@ -97,5 +151,22 @@ async function logout(): Promise<void> {
 
 .logout-wrap {
   padding: 24px 12px;
+}
+
+.popup-title {
+  padding: 16px;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.form-actions {
+  display: flex;
+  gap: 10px;
+  padding: 12px 16px calc(16px + env(safe-area-inset-bottom));
+}
+
+.form-actions :deep(.van-button) {
+  flex: 1;
 }
 </style>

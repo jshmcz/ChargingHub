@@ -29,8 +29,10 @@ import {
 const stations = ref<Station[]>([])
 const guns = ref<Gun[]>([])
 const reservations = ref<Reservation[]>([])
-const stationPick = ref('')
-const gunPick = ref('')
+// 场站/枪 ID 后端是 int64，必须用 number，
+// 否则预约请求体的 stationId/gunId 是字符串，服务端 decodeJSON 直接返回 400。
+const stationPick = ref<number>(0)
+const gunPick = ref<number>(0)
 const stationPopup = ref(false)
 const gunPopup = ref(false)
 const loading = ref(true)
@@ -51,7 +53,7 @@ function canCancel(item: Reservation): boolean {
   return ['pending', 'active'].includes(item.status)
 }
 
-async function loadGuns(stationId: string): Promise<void> {
+async function loadGuns(stationId: number): Promise<void> {
   gunLoading.value = true
   try {
     const remote = await stationApi.guns(stationId)
@@ -62,17 +64,17 @@ async function loadGuns(stationId: string): Promise<void> {
 }
 
 async function onStationChange(value: unknown): Promise<void> {
-  const id = String(value ?? '')
+  const id = Number(value ?? 0) || 0
   const found = stations.value.find((item) => item.id === id) || null
   stationPick.value = id
-  gunPick.value = ''
+  gunPick.value = 0
   guns.value = found?.guns || found?.piles?.flatMap((pile) => pile.guns || []) || []
   stationPopup.value = false
   if (found) await loadGuns(id)
 }
 
 function onGunChange(value: unknown): void {
-  gunPick.value = String(value ?? '')
+  gunPick.value = Number(value ?? 0) || 0
   gunPopup.value = false
 }
 
@@ -108,7 +110,7 @@ async function submit(): Promise<void> {
       message: `预约成功，预计启动：${formatTime(result.startAt)}`,
       duration: 2500,
     })
-    gunPick.value = ''
+    gunPick.value = 0
     await loadAll()
   } catch {
     // 统一由 request.ts 提示

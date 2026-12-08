@@ -44,7 +44,8 @@ const refreshing = ref(false)
 const stationOpen = ref(false)
 const savingStation = ref(false)
 const stationForm = reactive({
-  id: '',
+  // 场站 ID 后端是 int64，必须用 number，否则 update 请求体会 400。
+  id: 0,
   name: '',
   address: '',
   areaCode: '',
@@ -62,10 +63,10 @@ const stationForm = reactive({
 })
 
 const pileOpen = ref(false)
-const pileStationId = ref('')
+// 场站 ID 后端是 int64，必须用 number。
+const pileStationId = ref<number>(0)
 const savingPile = ref(false)
 const pileForm = reactive({ gunCount: '1', notifyEnabled: true })
-const pileStatusMap = reactive<Record<string, string>>({})
 
 const currentStation = computed(
   () => stations.value.find((item) => item.id === pileStationId.value) || null,
@@ -83,7 +84,7 @@ function currentPrice(station: Station): number {
 }
 
 function resetStationForm(): void {
-  stationForm.id = ''
+  stationForm.id = 0
   stationForm.name = ''
   stationForm.address = ''
   stationForm.areaCode = ''
@@ -141,12 +142,21 @@ async function openEdit(station: Station): Promise<void> {
   }
 }
 
+const PERIOD_NAMES = ['尖', '峰', '平', '谷']
+
 function addPeriod(): void {
   stationForm.periods.push({ name: '平', start: '', end: '', priceYuan: '1', serviceYuan: '0' })
 }
 
 function removePeriod(index: number): void {
   stationForm.periods.splice(index, 1)
+}
+
+// 云快充 V1.6 的 48 段费率只支持尖/峰/平/谷，循环选择避免输入非法名称。
+function cyclePeriodName(index: number): void {
+  const p = stationForm.periods[index]
+  const cur = PERIOD_NAMES.indexOf(p.name)
+  p.name = PERIOD_NAMES[(cur + 1) % PERIOD_NAMES.length]
 }
 
 /** 分时段必须严格覆盖全天 24 小时、无重叠无空隙（与后端校验一致） */
@@ -288,9 +298,6 @@ async function load(): Promise<void> {
     ])
     stations.value = stationData || []
     piles.value = pileData || []
-    piles.value.forEach((pile) => {
-      if (!(pile.id in pileStatusMap)) pileStatusMap[pile.id] = pile.status || ''
-    })
   } finally {
     loading.value = false
   }
@@ -330,16 +337,20 @@ async function createPile(): Promise<void> {
   }
 }
 
-async function savePileStatus(pile: Pile): Promise<void> {
-  const status = (pileStatusMap[pile.id] || '').trim()
-  if (!status) {
-    showToast('请填写桩状态')
-    return
-  }
+/** 设备连通状态：由设备心跳自动维护，运营侧只读 */
+function pileDeviceStatusText(status?: string): string {
+  if (status === 'online') return '在线'
+  if (status === 'offline') return '离线'
+  if (status === 'pending') return '未接入'
+  return status || '未知'
+}
+
+/** 启用/停用：仅影响是否接受新的充电启动，与设备在线状态无关 */
+async function togglePileEnabled(pile: Pile, enabled: boolean): Promise<void> {
   try {
-    await stationApi.updatePile(pile.id, status)
-    showToast({ type: 'success', message: '状态已更新' })
-    await load()
+    await stationApi.updatePileEnabled(pile.id, enabled)
+    pile.enabled = enabled
+    showToast({ type: 'success', message: enabled ? '已启用该充电桩' : '已停用该充电桩' })
   } catch {
     // 统一由 request.ts 提示
   }
@@ -457,7 +468,7 @@ onMounted(load)
               <span>时段 {{ index + 1 }}</span>
               <Button size="mini" plain type="danger" @click="removePeriod(index)">删除</Button>
             </div>
-            <Field v-model="p.name" label="名称" placeholder="峰 / 平 / 谷 / 尖" />
+            <Cell title="时段名称" :value="p.name || '点击选择'" is-link @click="cyclePeriodName(index)" />
             <Field v-model="p.start" label="开始" placeholder="08:00" />
             <Field v-model="p.end" label="结束" placeholder="22:00" />
             <Field v-model="p.priceYuan" label="电费(元/度)" type="number" />
@@ -504,7 +515,7 @@ onMounted(load)
           >
             <template #value>
               <div class="col" style="align-items: flex-end; gap: 6px">
-                <Tag size="medium" type="default">{{ pile.status || '未知状态' }}</Tag>
+                <Tag size="medium" type="default">{{ pileDeviceStatusText(pile.status) }}</Tag>
                 <div class="muted" style="font-size: 12px">邮件通知</div>
                 <Switch
                   :model-value="pile.notifyEnabled !== false"
@@ -514,12 +525,18 @@ onMounted(load)
               </div>
             </template>
           </Cell>
-          <Cell v-for="pile in stationPiles" :key="`${pile.id}-op`" title="桩状态">
+          <Cell v-for="pile in stationPiles" :key="`${pile.id}-op`" title="启用充电">
             <template #label>
-              <div class="pile-op">
-                <Field v-model="pileStatusMap[pile.id]" placeholder="输入新状态" />
-                <Button size="mini" type="primary" @click="savePileStatus(pile)">保存</Button>
+              <div class="muted" style="font-size: 12px">
+                停用后该桩不再接受新的充电启动，不影响设备心跳上报
               </div>
+            </template>
+            <template #right-icon>
+              <Switch
+                :model-value="pile.enabled !== false"
+                size="20px"
+                @change="(v: boolean) => togglePileEnabled(pile, v)"
+              />
             </template>
           </Cell>
         </CellGroup>
@@ -561,18 +578,6 @@ onMounted(load)
 
 .pile-actions {
   padding: 12px 16px;
-}
-
-.pile-op {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.pile-op :deep(.van-cell) {
-  padding: 6px 8px;
-  border: 1px solid #ebedf0;
-  border-radius: 6px;
 }
 
 .popup-foot,

@@ -18,7 +18,8 @@ const MANAGE_ROLES: Role[] = ['super', 'tenant_admin', 'operator']
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string>(localStorage.getItem(STORAGE_KEYS.token) || '')
   const role = ref<Role>((localStorage.getItem(STORAGE_KEYS.role) as Role | null) || 'user')
-  const tenantId = ref<string | null>(localStorage.getItem(STORAGE_KEYS.tenantId))
+  // 租户 ID 后端是 int64，必须用 number；localStorage 里存的是字符串，取出时转换。
+  const tenantId = ref<number | null>(Number(localStorage.getItem(STORAGE_KEYS.tenantId)) || null)
   const user = ref<UserInfo | null>(readUser())
 
   const isLogged = computed(() => !!token.value)
@@ -39,7 +40,7 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.setItem(STORAGE_KEYS.token, payload.token)
     localStorage.setItem(STORAGE_KEYS.role, payload.role)
     if (payload.tenantId) {
-      localStorage.setItem(STORAGE_KEYS.tenantId, payload.tenantId)
+      localStorage.setItem(STORAGE_KEYS.tenantId, String(payload.tenantId))
     } else {
       localStorage.removeItem(STORAGE_KEYS.tenantId)
     }
@@ -52,7 +53,7 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = payload.user
     localStorage.setItem(STORAGE_KEYS.role, payload.role)
     if (payload.tenantId) {
-      localStorage.setItem(STORAGE_KEYS.tenantId, payload.tenantId)
+      localStorage.setItem(STORAGE_KEYS.tenantId, String(payload.tenantId))
     } else {
       localStorage.removeItem(STORAGE_KEYS.tenantId)
     }

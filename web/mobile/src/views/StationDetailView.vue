@@ -27,7 +27,8 @@ import {
 
 const route = useRoute()
 const router = useRouter()
-const stationId = computed(() => String(route.params.id ?? ''))
+// 场站 ID 是 int64，必须转成 number 再提交，否则服务端返回 400。
+const stationId = computed(() => Number(route.params.id ?? 0) || 0)
 
 const station = ref<Station | null>(null)
 const periods = ref<StationTariffs['periods']>([])

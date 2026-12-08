@@ -11,6 +11,15 @@ const notifications = ref<Notification[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
 
+const EVENT_LABELS: Record<string, string> = {
+  reserved: '预约成功', reservation_cancelled: '预约取消', reservation_failed: '预约失败',
+  charge_started: '充电启动', charge_stopped: '充电停止', auto_stopped: '自动断电',
+  settled: '结算完成', low_balance: '余额预警', recharge: '充值到账', refund: '退款到账',
+}
+function eventLabel(event?: string): string {
+  return event ? (EVENT_LABELS[event] || event) : ''
+}
+
 async function load(): Promise<void> {
   loading.value = true
   try {
@@ -41,15 +50,15 @@ onMounted(load)
         <Cell
           v-for="item in notifications"
           :key="item.id"
-          :title="item.title || item.type || '系统通知'"
+          :title="item.subject || eventLabel(item.event) || '系统通知'"
         >
           <template #value>
             <Tag v-if="item.status" size="medium" type="default">{{ item.status }}</Tag>
           </template>
           <template #label>
             <div class="col notification-label">
-              <span v-if="item.content" class="content">{{ item.content }}</span>
-              <span class="muted">{{ formatTime(item.sentAt || item.createdAt) }}</span>
+              <span v-if="item.body" class="content">{{ item.body }}</span>
+              <span class="muted">{{ item.gunCode ? item.gunCode + ' · ' : '' }}{{ formatTime(item.sentAt || item.createdAt) }}</span>
             </div>
           </template>
         </Cell>

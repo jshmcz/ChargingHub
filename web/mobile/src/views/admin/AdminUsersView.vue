@@ -16,7 +16,7 @@ import {
 } from 'vant'
 import { adminApi, type CreateUserPayload } from '@/api/admin'
 import { walletApi, type WalletMutationPayload } from '@/api/wallets'
-import type { Role, UserInfo } from '@/api/types'
+import type { Role, Tenant, UserInfo } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { formatCents, roleTagType, roleText } from '@/utils/format'
 
@@ -24,11 +24,13 @@ const auth = useAuthStore()
 
 const keyword = ref('')
 const users = ref<UserInfo[]>([])
+const tenants = ref<Tenant[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
 
 const createOpen = ref(false)
 const creating = ref(false)
+const tenantPopup = ref(false)
 const createForm = reactive({
   phone: '',
   email: '',
@@ -40,7 +42,8 @@ const createForm = reactive({
 
 const editOpen = ref(false)
 const editing = ref(false)
-const editForm = reactive({ id: '', status: '', email: '', name: '' })
+// 用户 ID 后端是 int64，必须用 number，否则 updateUser 请求体里的 id 是字符串，服务端返回 400。
+const editForm = reactive({ id: 0, status: '', email: '', name: '' })
 
 const rechargeOpen = ref(false)
 const recharging = ref(false)
@@ -55,11 +58,19 @@ const rechargeForm = reactive({
 async function load(): Promise<void> {
   loading.value = true
   try {
-    users.value = await adminApi.users(keyword.value.trim() || undefined)
+    const [userData, tenantData] = await Promise.all([
+      adminApi.users(keyword.value.trim() || undefined),
+      auth.role === 'super' ? adminApi.tenants() : Promise.resolve([]),
+    ])
+    users.value = userData || []
+    tenants.value = tenantData || []
   } finally {
     loading.value = false
   }
 }
+
+const tenantNameOf = (id: number): string =>
+  tenants.value.find((t) => t.id === id)?.name || '请选择租户'
 
 async function onRefresh(): Promise<void> {
   await load()
@@ -89,7 +100,9 @@ async function createUser(): Promise<void> {
   }
   if (auth.role === 'super') {
     payload.role = createForm.role as Role
-    if (createForm.tenantId.trim()) payload.tenantId = createForm.tenantId.trim()
+    // tenantId 必须是 number：后端 userReq.TenantID 是 int64，
+    // 传字符串会让 decodeJSON 直接失败并返回 400。
+    if (createForm.tenantId.trim()) payload.tenantId = Number(createForm.tenantId.trim())
   }
 
   creating.value = true
@@ -174,6 +187,41 @@ async function submitRecharge(): Promise<void> {
 }
 
 onMounted(load)
+
+// 超管重置他人口令
+const resetPwdOpen = ref(false)
+const resettingPwd = ref(false)
+const resetPwdUser = ref<UserInfo | null>(null)
+const resetPwdForm = reactive({ newPassword: '', confirmPassword: '' })
+
+function openResetPassword(user: UserInfo): void {
+  resetPwdUser.value = user
+  Object.assign(resetPwdForm, { newPassword: '', confirmPassword: '' })
+  resetPwdOpen.value = true
+}
+
+async function submitResetPassword(): Promise<void> {
+  const user = resetPwdUser.value
+  if (!user) return
+  if (resetPwdForm.newPassword.length < 6) {
+    showToast('口令长度至少 6 位')
+    return
+  }
+  if (resetPwdForm.newPassword !== resetPwdForm.confirmPassword) {
+    showToast('两次输入的口令不一致')
+    return
+  }
+  resettingPwd.value = true
+  try {
+    await adminApi.resetPassword(user.id, resetPwdForm.newPassword)
+    showToast({ type: 'success', message: '口令已重置' })
+    resetPwdOpen.value = false
+  } catch {
+    // 统一由 request.ts 提示
+  } finally {
+    resettingPwd.value = false
+  }
+}
 </script>
 
 <template>
@@ -226,6 +274,15 @@ onMounted(load)
                 充值
               </Button>
               <Button size="mini" plain type="primary" @click="openEdit(user)">编辑</Button>
+              <Button
+                v-if="auth.role === 'super' || auth.role === 'tenant_admin'"
+                size="mini"
+                plain
+                type="warning"
+                @click="openResetPassword(user)"
+              >
+                重置口令
+              </Button>
             </div>
           </template>
         </Cell>
@@ -241,12 +298,26 @@ onMounted(load)
         <Field v-model="createForm.password" label="密码" type="password" placeholder="请输入初始密码" />
         <template v-if="auth.role === 'super'">
           <Field v-model="createForm.role" label="角色" placeholder="user / tenant_admin / operator" />
-          <Field v-model="createForm.tenantId" label="租户 ID" placeholder="创建租户管理员时填写" />
+          <Cell title="所属租户" :value="tenantNameOf(Number(createForm.tenantId) || 0)" is-link @click="tenantPopup = true" />
         </template>
       </div>
       <div class="form-actions">
         <Button block @click="createOpen = false">取消</Button>
         <Button block type="primary" :loading="creating" @click="createUser">创建</Button>
+      </div>
+    </Popup>
+
+    <Popup v-model:show="tenantPopup" position="bottom" round>
+      <div class="popup-title">选择租户</div>
+      <Cell
+        v-for="t in tenants"
+        :key="t.id"
+        clickable
+        :title="t.name"
+        @click="createForm.tenantId = String(t.id); tenantPopup = false"
+      />
+      <div class="popup-foot">
+        <Button block type="primary" @click="tenantPopup = false">关闭</Button>
       </div>
     </Popup>
 
@@ -275,6 +346,22 @@ onMounted(load)
       <div class="form-actions">
         <Button block @click="rechargeOpen = false">取消</Button>
         <Button block type="primary" :loading="recharging" @click="submitRecharge">确认充值</Button>
+      </div>
+    </Popup>
+
+    <Popup v-model:show="resetPwdOpen" position="bottom" round>
+      <div class="popup-title">重置用户口令</div>
+      <div class="popup-form">
+        <Field readonly label="用户" :model-value="resetPwdUser ? `${resetPwdUser.name} · ${resetPwdUser.phone}` : ''" />
+        <Field v-model="resetPwdForm.newPassword" label="新口令" type="password" placeholder="至少 6 位" />
+        <Field v-model="resetPwdForm.confirmPassword" label="确认口令" type="password" placeholder="再次输入新口令" />
+      </div>
+      <div class="muted" style="padding: 0 16px 8px; font-size: 12px">
+        重置后该用户在本租户的登录会话立即失效，需用新口令重新登录。
+      </div>
+      <div class="form-actions">
+        <Button block @click="resetPwdOpen = false">取消</Button>
+        <Button block type="primary" :loading="resettingPwd" @click="submitResetPassword">确定</Button>
       </div>
     </Popup>
   </div>

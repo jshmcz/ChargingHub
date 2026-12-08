@@ -18,7 +18,7 @@ import { chargeApi, type GunByToken } from '@/api/charge'
 import { orderApi } from '@/api/orders'
 import { reservationApi } from '@/api/reservations'
 import { stationApi } from '@/api/stations'
-import type { Order, Station } from '@/api/types'
+import type { Gun, Order, Station } from '@/api/types'
 import {
   formatCents,
   formatTime,
@@ -29,7 +29,7 @@ import {
 } from '@/utils/format'
 
 interface GunOption {
-  id: string
+  id: number
   label: string
   stationName: string
   status: string
@@ -38,7 +38,9 @@ interface GunOption {
 const route = useRoute()
 const stations = ref<Station[]>([])
 const orders = ref<Order[]>([])
-const selectedGunId = ref(String(route.query.gunId ?? ''))
+// 枪 ID 后端是 int64（JSON number），此处必须是 number，
+// 否则请求体里的 gunId 是字符串，服务端 decodeJSON 会直接返回 400。
+const selectedGunId = ref<number>(Number(route.query.gunId ?? 0) || 0)
 const gunPopup = ref(false)
 const loading = ref(false)
 const acting = ref(false)
@@ -49,9 +51,14 @@ const scannedGun = ref<GunByToken | null>(null)
 const scanError = ref('')
 const isScanMode = computed(() => scanToken.value.length > 0)
 
+// 选枪列表：后端场站列表不返回 guns，需按场站逐个拉取。
+// 之前依赖 station.guns/station.piles，导致 gunOptions 恒为空、
+// 用户无法手动选枪，只能扫码进入。
+const stationGuns = ref<Record<number, Gun[]>>({})
+
 const gunOptions = computed<GunOption[]>(() =>
   stations.value.flatMap((station) => {
-    const guns = station.guns || station.piles?.flatMap((pile) => pile.guns || []) || []
+    const guns = stationGuns.value[station.id] || []
     return guns.map((gun) => ({
       id: gun.id,
       label: `枪 ${String(gun.gunNo ?? gun.no ?? gun.name ?? gun.id).slice(0, 12)}`,
@@ -75,12 +82,12 @@ const chargingOrder = computed<Order | null>(() => {
 watch(
   () => route.query.gunId,
   (value) => {
-    if (typeof value === 'string') selectedGunId.value = value
+    if (typeof value === 'string') selectedGunId.value = Number(value) || 0
   },
 )
 
 function onGunChange(value: unknown): void {
-  selectedGunId.value = String(value ?? '')
+  selectedGunId.value = Number(value ?? 0) || 0
   gunPopup.value = false
 }
 
@@ -94,7 +101,7 @@ async function load(): Promise<void> {
         chargeApi.gunByToken(scanToken.value)
           .then((gun) => {
             scannedGun.value = gun
-            selectedGunId.value = String(gun.gunId)
+            selectedGunId.value = gun.gunId
           })
           .catch((error: unknown) => {
             scannedGun.value = null
@@ -102,7 +109,23 @@ async function load(): Promise<void> {
           }),
       )
     } else {
-      tasks.push(stationApi.list().then((data) => { stations.value = data || [] }))
+      tasks.push(
+        stationApi.list().then(async (data) => {
+          stations.value = data || []
+          // 逐场站拉取充电枪；单站失败不影响其它场站。
+          const entries = await Promise.all(
+            stations.value.map(async (station) => {
+              try {
+                const list = await stationApi.guns(station.id)
+                return [station.id, list || []] as const
+              } catch {
+                return [station.id, [] as Gun[]] as const
+              }
+            }),
+          )
+          stationGuns.value = Object.fromEntries(entries)
+        }),
+      )
     }
     const [orderData] = await Promise.all(tasks)
     orders.value = (orderData as Order[]) || []
@@ -124,7 +147,7 @@ async function reserveCharge(): Promise<void> {
   }
   acting.value = true
   try {
-    await reservationApi.create(String(scannedGun.value.stationId), String(scannedGun.value.gunId))
+    await reservationApi.create(scannedGun.value.stationId, scannedGun.value.gunId)
     showToast({ type: 'success', message: '预约成功' })
     await load()
   } catch {

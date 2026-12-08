@@ -89,6 +89,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '预约管理', roles: ['super', 'tenant_admin', 'operator'] },
   },
   {
+    path: '/admin/orders',
+    name: 'AdminOrders',
+    component: () => import('@/views/admin/AdminOrdersView.vue'),
+    meta: { title: '订单管理', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
     path: '/admin/smtp',
     name: 'AdminSmtp',
     component: () => import('@/views/admin/AdminSmtpView.vue'),
