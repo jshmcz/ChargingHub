@@ -11,16 +11,22 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func TestGatewayE2E(t *testing.T) {
+// deviceTestDB 建一套最小可用的设备侧测试库。
+// 注意：station_tariffs 的 id 必须唯一，早期版本两行都用 id=1 导致
+// 第二行（谷时段）插入失败，测试却用 Logf 而非 Fatalf 断言，把缺陷掩盖掉了。
+func deviceTestDB(t *testing.T) *sql.DB {
+	t.Helper()
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	db.SetMaxOpenConns(1)
 	for _, ddl := range []string{
 		`CREATE TABLE piles(id INTEGER PRIMARY KEY,device_no TEXT,status TEXT,last_seen_at TEXT,station_id INTEGER)`,
 		`CREATE TABLE guns(id INTEGER PRIMARY KEY,pile_id INTEGER,gun_no INTEGER,gun_code TEXT)`,
-		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER,trade_no TEXT,last_report_at TEXT,end_at TEXT)`,
+		// 字段的 NOT NULL/DEFAULT 必须与生产 schema 一致：
+		// 否则 Scan 到 NULL 会失败，rows.Next 仍返回 true，导致行被静默跳过。
+		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE energy_snapshots(id INTEGER PRIMARY KEY,order_id INTEGER,at TEXT,cumulative_wh INTEGER)`,
 		`CREATE TABLE device_commands(id INTEGER PRIMARY KEY,device_no TEXT,gun_code TEXT,command TEXT,payload TEXT,status TEXT,created_at TEXT,acked_at TEXT)`,
 		`CREATE TABLE stations(id INTEGER PRIMARY KEY,tariff_mode TEXT,price_cents_per_kwh INTEGER,service_fee_cents_per_kwh INTEGER,loss_percent REAL)`,
@@ -30,12 +36,35 @@ func TestGatewayE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, _ = db.Exec(`INSERT INTO piles(id,device_no,status,station_id) VALUES(1,'32068400000001','offline',1)`)
-	_, _ = db.Exec(`INSERT INTO guns(id,pile_id,gun_no,gun_code) VALUES(1,1,1,'3206840000000101')`)
-	_, _ = db.Exec(`INSERT INTO orders(id,gun_id,status) VALUES(1,1,'charging')`)
-	_, _ = db.Exec(`INSERT INTO stations(id,tariff_mode,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent) VALUES(1,'tou',150,5,5)`)
-	_, _ = db.Exec(`INSERT INTO station_tariffs VALUES(1,1,'峰','08:00','22:00',180,6,1)`)
-	_, _ = db.Exec(`INSERT INTO station_tariffs VALUES(1,1,'谷','22:00','08:00',90,3,1)`)
+	return db
+}
+
+func TestGatewayE2E(t *testing.T) {
+	db := deviceTestDB(t)
+	defer db.Close()
+
+	// 固件数据必须真的插入成功，插入失败要立刻报错而不是静默继续。
+	inserts := []string{
+		`INSERT INTO piles(id,device_no,status,station_id) VALUES(1,'32068400000001','offline',1)`,
+		`INSERT INTO guns(id,pile_id,gun_no,gun_code) VALUES(1,1,1,'3206840000000101')`,
+		`INSERT INTO orders(id,gun_id,status,start_at,trade_no) VALUES(1,1,'charging',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'')`,
+		`INSERT INTO stations(id,tariff_mode,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent) VALUES(1,'tou',150,5,5)`,
+		`INSERT INTO station_tariffs(id,station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled) VALUES(1,1,'峰','08:00','22:00',180,6,1)`,
+		`INSERT INTO station_tariffs(id,station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled) VALUES(2,1,'谷','22:00','08:00',90,3,1)`,
+	}
+	for _, ins := range inserts {
+		if _, err := db.Exec(ins); err != nil {
+			t.Fatalf("fixture insert failed (%v): %s", err, ins)
+		}
+	}
+	// 确认两行时段都真的入库了 —— 这正是旧测试漏掉的地方。
+	var tariffCount int
+	if err := db.QueryRow(`SELECT count(*) FROM station_tariffs WHERE station_id=1`).Scan(&tariffCount); err != nil {
+		t.Fatal(err)
+	}
+	if tariffCount != 2 {
+		t.Fatalf("station_tariffs rows=%d want 2 (one of the periods was never inserted)", tariffCount)
+	}
 
 	gw := NewGateway(db)
 	srv, err := net.Listen("tcp", "127.0.0.1:0")
@@ -57,7 +86,11 @@ func TestGatewayE2E(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	send := func(cmd byte, seq uint16, body []byte) Frame {
-		if _, err := conn.Write(buildFrame(cmd, seq, body)); err != nil {
+		frame, err := buildFrame(cmd, seq, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(frame); err != nil {
 			t.Fatal(err)
 		}
 		raw, err := readTestFrame(conn)
@@ -97,10 +130,20 @@ func TestGatewayE2E(t *testing.T) {
 	if len(f.Body) != 7+2+8*4+1+48 {
 		t.Fatalf("model body len=%d want %d", len(f.Body), 7+2+32+1+48)
 	}
-	if f.Body[7+2+32] != 5 {
-		t.Fatalf("loss ratio=%d want 5", f.Body[7+2+32])
+	// 云快充 V1.6 要求计损比例置 0（平台侧统一算损耗，避免桩端二次放大）
+	if f.Body[7+2+32] != 0 {
+		t.Fatalf("loss ratio=%d want 0 (protocol requires 0)", f.Body[7+2+32])
 	}
-	t.Logf("model OK: loss=%d, 08:00 slot=%d, 23:00 slot=%d", f.Body[41], f.Body[42+16], f.Body[42+46])
+	// 48 段费率表：08:00 属峰段(1)，23:00 属谷段(3)。
+	// 旧测试用 t.Logf 只打印不断言，费率表写错也发现不了。
+	slotBase := 7 + 2 + 32 + 1
+	if got := f.Body[slotBase+16]; got != 1 {
+		t.Fatalf("08:00 slot rate=%d want 1 (峰)", got)
+	}
+	if got := f.Body[slotBase+46]; got != 3 {
+		t.Fatalf("23:00 slot rate=%d want 3 (谷)", got)
+	}
+	t.Log("model OK: loss=0, 08:00 slot=峰, 23:00 slot=谷")
 
 	// 0x13 遥测：累计电量 12.345 kWh = 123450 个 0.0001kWh 单位
 	tel := make([]byte, 60)
@@ -110,7 +153,11 @@ func TestGatewayE2E(t *testing.T) {
 	tel[24] = 0x03
 	copy(tel[46:50], putLE32(123450))
 	copy(tel[50:54], putLE32(129622))
-	if _, err := conn.Write(buildFrame(0x13, 3, tel)); err != nil {
+	telFrame, err := buildFrame(0x13, 3, tel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(telFrame); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(120 * time.Millisecond)
@@ -136,8 +183,238 @@ func readTestFrame(conn net.Conn) ([]byte, error) {
 		return nil, err
 	}
 	rest := make([]byte, int(l)+2)
-	if _, err := io.ReadFull(br, rest); err != nil {
+	if _, err = io.ReadFull(br, rest); err != nil {
 		return nil, err
 	}
 	return append([]byte{0x68, l}, rest...), nil
+}
+
+// newTestPeer 建一条带 devConn 的测试连接，并起一个 goroutine 吞掉写出的帧。
+func newTestPeer(t *testing.T, deviceNo string) (*devConn, *sql.DB, func() []byte) {
+	t.Helper()
+	db := deviceTestDB(t)
+	if _, err := db.Exec(`INSERT INTO piles(id,device_no,status,station_id) VALUES(1,'32068400000001','online',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO guns(id,pile_id,gun_no,gun_code) VALUES(1,1,1,'3206840000000101')`); err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	replies := make(chan []byte, 4)
+	go func() {
+		br := bufio.NewReader(server)
+		for {
+			h, err := br.ReadByte()
+			if err != nil {
+				return
+			}
+			if h != 0x68 {
+				return
+			}
+			l, err := br.ReadByte()
+			if err != nil {
+				return
+			}
+			rest := make([]byte, int(l)+2)
+			if _, err = io.ReadFull(br, rest); err != nil {
+				return
+			}
+			replies <- append([]byte{0x68, l}, rest...)
+		}
+	}()
+	dc := &devConn{conn: client, deviceNo: deviceNo}
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+		db.Close()
+	})
+	return dc, db, func() []byte {
+		select {
+		case b := <-replies:
+			return b
+		case <-time.After(2 * time.Second):
+			return nil
+		}
+	}
+}
+
+// TestTransactionUsesMeteredEnergy 回归：0x3B 必须取「表计总电量」(偏移112)，
+// 而非「计损总电量」(偏移116)，否则平台再叠加 loss_percent 会双重放大扣费。
+func TestTransactionUsesMeteredEnergy(t *testing.T) {
+	dc, db, nextReply := newTestPeer(t, "32068400000001")
+	if _, err := db.Exec(`INSERT INTO orders(id,gun_id,status,start_at,trade_no) VALUES(1,1,'charging',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'')`); err != nil {
+		t.Fatal(err)
+	}
+	// 构造 0x3B：表计总电量=12345 Wh(偏移112)，计损总电量=12962 Wh(偏移116)
+	b := make([]byte, 158)
+	copy(b[0:16], noToBCD("3206840000000101202601021200000001", 16))
+	copy(b[16:23], noToBCD("32068400000001", 7)) // 桩号在偏移16
+	b[23] = 0x01
+	copy(b[112:116], putLE32(123450)) // 表计总电量 12.345 kWh
+	copy(b[116:120], putLE32(129620)) // 计损总电量 12.962 kWh（不应采用）
+
+	gw := NewGateway(db)
+	gw.handleTransaction(dc, Frame{Seq: 1, Cmd: 0x3B, Body: b})
+
+	var wh int64
+	var status string
+	_ = db.QueryRow(`SELECT energy_wh,status FROM orders WHERE id=1`).Scan(&wh, &status)
+	if wh != 12345 {
+		t.Fatalf("energy_wh=%d want 12345 (metered, offset112), got loss value means double-count bug", wh)
+	}
+	if status != "pending_settle" {
+		t.Fatalf("status=%q want pending_settle", status)
+	}
+	var snaps int
+	_ = db.QueryRow(`SELECT count(*) FROM energy_snapshots WHERE order_id=1`).Scan(&snaps)
+	if snaps != 1 {
+		t.Fatalf("snapshots=%d want 1", snaps)
+	}
+	// 0x40 应答结果必须是成功
+	raw := nextReply()
+	if raw == nil {
+		t.Fatal("no 0x40 reply")
+	}
+	f, err := parseFrame(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Cmd != 0x40 {
+		t.Fatalf("reply cmd=0x%02X want 0x40", f.Cmd)
+	}
+	if len(f.Body) < 17 || f.Body[16] != 0x00 {
+		t.Fatalf("ack result=%v want 0x00", f.Body)
+	}
+	t.Log("transaction metered energy OK (no double loss)")
+}
+
+// TestTransactionRejectsForgedEnergy 回归：伪造 0x3B（超大电量、冒用其它桩号、
+// 流水号不匹配）必须被拒绝，且 0x40 回执结果必须是 0x01（非法账单），
+// 否则桩端会删除本地账单而平台没有记录，造成账单永久丢失。
+func TestTransactionRejectsForgedEnergy(t *testing.T) {
+	cases := []struct {
+		name       string
+		connPile   string
+		orderFlow  string
+		reportFlow string
+		energy     uint32
+	}{
+		{"冒用其它桩号", "32068400000002", "", "3206840000000101202601021200000001", 123450},
+		{"流水号不匹配", "32068400000001", "3206840000000101202601021200000009", "3206840000000101202601021200000001", 123450},
+		{"超大伪造电量", "32068400000001", "", "3206840000000101202601021200000001", 0xFFFFFFFF},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dc, db, nextReply := newTestPeer(t, c.connPile)
+			if _, err := db.Exec(`INSERT INTO orders(id,gun_id,status,start_at,trade_no) VALUES(1,1,'charging',strftime('%Y-%m-%dT%H:%M:%SZ','now'),?)`, c.orderFlow); err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, 158)
+			copy(b[0:16], noToBCD(c.reportFlow, 16))
+			copy(b[16:23], noToBCD("32068400000001", 7))
+			b[23] = 0x01
+			copy(b[112:116], putLE32(c.energy))
+
+			gw := NewGateway(db)
+			gw.handleTransaction(dc, Frame{Seq: 1, Cmd: 0x3B, Body: b})
+
+			// 订单电量必须保持为 0，不得被伪造数据覆盖
+			var wh int64
+			_ = db.QueryRow(`SELECT energy_wh FROM orders WHERE id=1`).Scan(&wh)
+			if wh != 0 {
+				t.Fatalf("forged energy was written: energy_wh=%d want 0", wh)
+			}
+			// 必须回 0x01 非法账单
+			raw := nextReply()
+			if raw == nil {
+				t.Fatal("no 0x40 reply")
+			}
+			f, err := parseFrame(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.Body) < 17 || f.Body[16] != 0x01 {
+				t.Fatalf("ack result=%v want 0x01 (非法账单)", f.Body)
+			}
+		})
+	}
+}
+
+// TestAckDeviceCommandUpdatesStatus 回归：ack 语句原先写成
+// `UPDATE ... WHERE ... ORDER BY id DESC LIMIT 1`，SQLite 不支持该语法，
+// 必然报错且错误被吞掉，导致指令永远停在 sent、无法确认也不会重发。
+func TestAckDeviceCommandUpdatesStatus(t *testing.T) {
+	db := deviceTestDB(t)
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO device_commands(id,device_no,gun_code,command,payload,status,created_at)
+		VALUES(1,'32068400000001','3206840000000101','START','1','sent',strftime('%Y-%m-%dT%H:%M:%SZ','now'))`); err != nil {
+		t.Fatal(err)
+	}
+	gw := NewGateway(db)
+	// 0x33 启机回复：流水号16B + 桩号7B(偏移16) + 枪号 + 结果
+	body := make([]byte, 25)
+	copy(body[16:23], noToBCD("32068400000001", 7))
+	body[23] = 0x01
+	body[24] = 0x00
+
+	gw.ackDeviceCommand(Frame{Cmd: 0x33, Body: body}, "START")
+
+	var status string
+	_ = db.QueryRow(`SELECT status FROM device_commands WHERE id=1`).Scan(&status)
+	if status != "acked" {
+		t.Fatalf("device_commands status=%q want acked (ack UPDATE failed silently)", status)
+	}
+	t.Log("ack state machine OK")
+}
+
+// TestPlausibleEnergy 回归：伪造电量必须被合理性校验拦下。
+func TestPlausibleEnergy(t *testing.T) {
+	start := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
+	// 10 分钟充满 400kW → 上限约 400*600/1000 = 240kWh + 50kWh 容差 = 290kWh
+	if !plausibleEnergy(0, 200_000, start) {
+		t.Fatal("200kWh in 10min should be plausible")
+	}
+	if plausibleEnergy(0, 500_000, start) {
+		t.Fatal("500kWh in 10min should be rejected")
+	}
+	if plausibleEnergy(100_000, 50_000, start) {
+		t.Fatal("energy decrease should be rejected")
+	}
+	if plausibleEnergy(0, 3_000_000, start) {
+		t.Fatal("energy above absolute cap should be rejected")
+	}
+	t.Log("energy plausibility OK")
+}
+
+// TestPeriodAtMinHandlesDuplicatedNames 回归：同名时段（如早峰/晚峰）都必须按时间命中。
+//
+// 早期实现用 map[string]tariffPeriod 按名称索引时段，同名两段互相覆盖，
+// 第一段的时间范围整个丢失，桩屏把那段显示成默认平段价，
+// 与平台按时间匹配算出的账单不一致（钱款争议）。
+// 平台侧 calcCharge 用 slice 匹配，网关侧必须一致。
+func TestPeriodAtMinHandlesDuplicatedNames(t *testing.T) {
+	periods := []tariffPeriod{
+		{name: "谷", start: "00:00", end: "07:00", price: 38},
+		{name: "峰", start: "07:00", end: "12:00", price: 58},
+		{name: "峰", start: "12:00", end: "22:00", price: 58},
+		{name: "谷", start: "22:00", end: "24:00", price: 38},
+	}
+	cases := []struct {
+		minute int
+		want   string
+	}{
+		{0, "谷"},
+		{6*60 + 30, "谷"},
+		{7 * 60, "峰"},     // 早峰起点
+		{11*60 + 30, "峰"}, // 早峰终点前
+		{12 * 60, "峰"},    // 晚峰起点 —— 早期实现此处会失配
+		{21*60 + 30, "峰"},
+		{22 * 60, "谷"},
+		{23*60 + 30, "谷"},
+	}
+	for _, c := range cases {
+		if got := periodAtMin(c.minute, periods); got != c.want {
+			t.Errorf("periodAtMin(%d)=%q want %q", c.minute, got, c.want)
+		}
+	}
 }

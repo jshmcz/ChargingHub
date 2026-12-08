@@ -21,10 +21,22 @@ const (
 	noEncrypt  = 0x00
 )
 
+const (
+	// maxDataLen 长度域上限：1 字节，但协议规定不得超过 200。
+	maxDataLen = 200
+	// frameHeaderLen 长度域覆盖的固定头长度：序列号(2) + 加密标志(1) + 帧类型(1)。
+	frameHeaderLen = 4
+	// maxBodyLen 消息体最大长度 = 长度域上限 - 固定头长度 = 196。
+	// 早期实现误写为 195（把 CRC 也算进了长度域），白白少发 1 字节；
+	// 且超长时静默截断，会让桩端收到一帧内容错误但 CRC 正确的报文。
+	maxBodyLen = maxDataLen - frameHeaderLen
+)
+
 var (
 	ErrInvalidFrame = errors.New("invalid frame")
 	ErrBadCRC       = errors.New("crc mismatch")
 	ErrEncrypted    = errors.New("encrypted frames are not supported")
+	ErrFrameTooLong = errors.New("frame body exceeds protocol limit")
 )
 
 type Frame struct {
@@ -52,11 +64,13 @@ func crc16(data []byte) uint16 {
 }
 
 // buildFrame 组装一帧标准报文。body 为完整消息体（含 BCD 桩编号等字段）。
-func buildFrame(cmd byte, seq uint16, body []byte) []byte {
-	if len(body) > 195 {
-		body = body[:195] // 数据长度 1 字节最大 200，减去头部 4 与 CRC 2
+// 消息体超长时返回错误而不是静默截断 —— 截断后 CRC 依然正确，
+// 桩端会把它当成一帧内容错误的合法报文解析，比直接失败更难排查。
+func buildFrame(cmd byte, seq uint16, body []byte) ([]byte, error) {
+	if len(body) > maxBodyLen {
+		return nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLong, len(body), maxBodyLen)
 	}
-	dataLen := 4 + len(body)
+	dataLen := frameHeaderLen + len(body)
 	out := make([]byte, 0, 2+dataLen+2)
 	out = append(out, frameStart, byte(dataLen))
 	out = append(out, byte(seq&0xFF), byte(seq>>8)) // 低字节在前
@@ -64,7 +78,7 @@ func buildFrame(cmd byte, seq uint16, body []byte) []byte {
 	out = append(out, body...)
 	c := crc16(out[2:])
 	out = append(out, byte(c&0xFF), byte(c>>8))
-	return out
+	return out, nil
 }
 
 // parseFrame 校验并解析一帧标准报文。
@@ -73,7 +87,11 @@ func parseFrame(raw []byte) (Frame, error) {
 		return Frame{}, ErrInvalidFrame
 	}
 	dataLen := int(raw[1])
-	if dataLen < 4 || len(raw) != 2+dataLen+2 {
+	// 长度域必须落在协议规定的区间内：至少能装下固定头，且不超过 200。
+	if dataLen < frameHeaderLen || dataLen > maxDataLen {
+		return Frame{}, ErrInvalidFrame
+	}
+	if len(raw) != 2+dataLen+2 {
 		return Frame{}, ErrInvalidFrame
 	}
 	got := binary.LittleEndian.Uint16(raw[len(raw)-2:])

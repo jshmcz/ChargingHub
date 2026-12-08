@@ -22,18 +22,55 @@ import (
 type Gateway struct {
 	DB    *sql.DB
 	mu    sync.Mutex
-	conns map[string]net.Conn
-	seq   uint32
+	conns map[string]*devConn
 	log   *log.Logger
+	// liveConns 当前已建立的桩连接数，用于连接数上限保护。
+	liveConns int32
 }
 
 func NewGateway(db *sql.DB) *Gateway {
-	return &Gateway{DB: db, conns: map[string]net.Conn{}, log: log.New(os.Stdout, "[device] ", log.LstdFlags)}
+	return &Gateway{DB: db, conns: map[string]*devConn{}, log: log.New(os.Stdout, "[device] ", log.LstdFlags)}
 }
 
-func (g *Gateway) nextSeq() uint16 {
-	return uint16(atomic.AddUint32(&g.seq, 1) & 0xFFFF)
+// devConn 封装一条已建立的桩连接。
+// 写帧必须串行：net.Conn.Write 不是并发安全的，而应答(g.reply)、
+// 远程指令(SendCommand)、离线补发(flushPending) 会从不同 goroutine
+// 写同一条连接，并发写会导致两帧字节交织、CRC 校验失败。
+type devConn struct {
+	conn net.Conn
+	wmu  sync.Mutex
+	// deviceNo 是本连接登录(0x01)时绑定的桩号；未登录为空。
+	// 交易帧(0x3B/0x13)必须与之一致，防止一个连接伪造其它桩的数据。
+	deviceNo string
+	// seq 是本连接的下行序列号计数器。协议要求序列号「每连接从 0 开始递增」，
+	// 早期实现用全局共享计数器，导致多桩并发时序列号跳号，桩端可能拒收。
+	seq uint32
 }
+
+// nextSeq 取本连接的下行序列号：先取值再自增，首帧为 0。
+// atomic.AddUint32 返回自增后的值，减 1 即本次应使用的序号。
+func (d *devConn) nextSeq() uint16 {
+	return uint16((atomic.AddUint32(&d.seq, 1) - 1) & 0xFFFF)
+}
+
+// write 串行写出一帧，并设置写超时，避免桩端不读取时 goroutine 永久阻塞。
+func (d *devConn) write(cmd byte, seq uint16, body []byte) error {
+	frame, err := buildFrame(cmd, seq, body)
+	if err != nil {
+		return err
+	}
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	_ = d.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	defer d.conn.SetWriteDeadline(time.Time{})
+	_, err = d.conn.Write(frame)
+	return err
+}
+
+// maxDeviceConns 桩连接数上限。
+// 网关与 API 共用同一个 SQLite 连接池（SetMaxOpenConns(1)），
+// 海量空连接会各占一个 goroutine 与 fd，2000 条 TCP 即可拖垮整站。
+const maxDeviceConns = 512
 
 func (g *Gateway) Start(addr string) error {
 	ln, err := net.Listen("tcp", addr)
@@ -48,6 +85,12 @@ func (g *Gateway) Start(addr string) error {
 				g.log.Printf("accept: %v", err)
 				continue
 			}
+			if n := atomic.AddInt32(&g.liveConns, 1); n > maxDeviceConns {
+				atomic.AddInt32(&g.liveConns, -1)
+				g.log.Printf("reject connection from %s: live connections exceed limit %d", conn.RemoteAddr(), maxDeviceConns)
+				_ = conn.Close()
+				continue
+			}
 			go g.handleConn(conn)
 		}
 	}()
@@ -57,6 +100,8 @@ func (g *Gateway) Start(addr string) error {
 // handleConn 按标准帧格式拆包：0x68 + 数据长度 + 长度所指示的后续字节 + CRC。
 func (g *Gateway) handleConn(conn net.Conn) {
 	defer conn.Close()
+	defer atomic.AddInt32(&g.liveConns, -1)
+	dc := &devConn{conn: conn}
 	reader := bufio.NewReader(conn)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Minute))
@@ -85,31 +130,36 @@ func (g *Gateway) handleConn(conn net.Conn) {
 			continue
 		}
 		if frame.Encrypted != noEncrypt {
-			g.log.Printf("encrypted frame ignored from %s", conn.RemoteAddr())
+			// 本平台只实现不加密传输。桩端若配置了 3DES，这里会持续丢帧，
+			// 现场表现为「桩在线但平台收不到任何数据」，必须给出明确指引。
+			g.log.Printf("encrypted frame (3DES) from %s ignored: platform only supports plain frames, "+
+				"please disable encryption on the pile side", conn.RemoteAddr())
 			continue
 		}
-		g.handleFrame(conn, frame)
+		g.handleFrame(dc, frame)
 	}
 }
 
-func (g *Gateway) reply(conn net.Conn, req Frame, cmd byte, body []byte) {
-	_, _ = conn.Write(buildFrame(cmd, req.Seq, body))
+func (g *Gateway) reply(dc *devConn, req Frame, cmd byte, body []byte) {
+	if err := dc.write(cmd, req.Seq, body); err != nil {
+		g.log.Printf("write frame cmd=0x%02X: %v", cmd, err)
+	}
 }
 
-func (g *Gateway) handleFrame(conn net.Conn, f Frame) {
+func (g *Gateway) handleFrame(dc *devConn, f Frame) {
 	switch f.Cmd {
 	case 0x01: // 充电桩登录认证
-		g.handleLogin(conn, f)
+		g.handleLogin(dc, f)
 	case 0x03: // 心跳包
-		g.handleHeartbeat(conn, f)
+		g.handleHeartbeat(dc, f)
 	case 0x05: // 计费模型验证请求
-		g.handleModelCheck(conn, f)
+		g.handleModelCheck(dc, f)
 	case 0x09: // 计费模型请求
-		g.handleModelRequest(conn, f)
+		g.handleModelRequest(dc, f)
 	case 0x13: // 上传实时监测数据
-		g.handleTelemetry(f)
+		g.handleTelemetry(dc, f)
 	case 0x3B: // 交易记录
-		g.handleTransaction(conn, f)
+		g.handleTransaction(dc, f)
 	case 0x33: // 远程启动充电命令回复
 		g.ackDeviceCommand(f, "START")
 	case 0x35: // 远程停机命令回复
@@ -135,7 +185,8 @@ func (g *Gateway) resolvePile(no string) (string, error) {
 }
 
 // handleLogin 0x01 -> 0x02。登录成功消息体：桩编号 7B + 结果 1B(0x00 成功)。
-func (g *Gateway) handleLogin(conn net.Conn, f Frame) {
+// 登录同时把连接与桩号绑定，后续交易帧必须使用同一桩号。
+func (g *Gateway) handleLogin(dc *devConn, f Frame) {
 	no := f.DeviceNo
 	body := noToBCD(no, 7)
 	if len(f.Body) < 7 {
@@ -143,20 +194,30 @@ func (g *Gateway) handleLogin(conn net.Conn, f Frame) {
 	}
 	deviceNo, err := g.resolvePile(no)
 	if err != nil {
-		g.reply(conn, f, 0x02, append(append([]byte(nil), body...), 0x01))
+		// 桩号不存在：回 0x02 结果 0x01（登录失败）。
+		// 协议 5.1 要求登录失败后桩端断开重试，平台这边也主动断开，
+		// 否则桩会保持一条永远无法鉴权的空连接。
+		g.log.Printf("login rejected: unknown pile %q from %s", no, dc.conn.RemoteAddr())
+		_ = dc.write(0x02, f.Seq, append(append([]byte(nil), body...), 0x01))
+		_ = dc.conn.Close()
 		return
 	}
 	_, _ = g.DB.Exec(`UPDATE piles SET status='online',last_seen_at=? WHERE device_no=?`, nowStr(), deviceNo)
+	dc.deviceNo = deviceNo
 	g.mu.Lock()
-	g.conns[deviceNo] = conn
+	// 同一桩重连时，关闭旧连接，避免旧连接继续持有已失效的状态。
+	if old, ok := g.conns[deviceNo]; ok && old != dc {
+		_ = old.conn.Close()
+	}
+	g.conns[deviceNo] = dc
 	g.mu.Unlock()
-	g.reply(conn, f, 0x02, append(append([]byte(nil), body...), 0x00))
-	g.log.Printf("pile %s logged in from %s", deviceNo, conn.RemoteAddr())
+	_ = dc.write(0x02, f.Seq, append(append([]byte(nil), body...), 0x00))
+	g.log.Printf("pile %s logged in from %s", deviceNo, dc.conn.RemoteAddr())
 	g.flushPending(deviceNo)
 }
 
 // handleHeartbeat 0x03 -> 0x04。消息体：桩编号 7B + 枪号 1B + 枪状态 1B。
-func (g *Gateway) handleHeartbeat(conn net.Conn, f Frame) {
+func (g *Gateway) handleHeartbeat(dc *devConn, f Frame) {
 	no := f.DeviceNo
 	deviceNo, err := g.resolvePile(no)
 	if err != nil {
@@ -170,18 +231,18 @@ func (g *Gateway) handleHeartbeat(conn net.Conn, f Frame) {
 		body = append(body, 0x01)
 	}
 	body = append(body, 0x00)
-	g.reply(conn, f, 0x04, body)
+	g.reply(dc, f, 0x04, body)
 }
 
 // handleModelCheck 0x05 -> 0x06。始终告知模型不一致，让桩发起 0x09 拉取最新模型。
-func (g *Gateway) handleModelCheck(conn net.Conn, f Frame) {
+func (g *Gateway) handleModelCheck(dc *devConn, f Frame) {
 	body := append([]byte(nil), noToBCD(f.DeviceNo, 7)...)
 	body = append(body, 0x01, 0x00, 0x01) // 模型编号 0100 + 结果 0x01（不一致）
-	g.reply(conn, f, 0x06, body)
+	g.reply(dc, f, 0x06, body)
 }
 
 // handleModelRequest 0x09 -> 0x0A：按场站资费生成 48 个半小时费率段并下发，含计损比例。
-func (g *Gateway) handleModelRequest(conn net.Conn, f Frame) {
+func (g *Gateway) handleModelRequest(dc *devConn, f Frame) {
 	deviceNo, err := g.resolvePile(f.DeviceNo)
 	if err != nil {
 		return
@@ -191,73 +252,326 @@ func (g *Gateway) handleModelRequest(conn net.Conn, f Frame) {
 		g.log.Printf("tariff model for %s: %v", deviceNo, err)
 		return
 	}
-	g.reply(conn, f, 0x0A, model)
+	g.reply(dc, f, 0x0A, model)
 	g.log.Printf("tariff model sent to %s (%d bytes)", deviceNo, len(model))
+}
+
+// orderRef 是网关侧定位到的一笔在充订单。
+type orderRef struct {
+	ID       int64
+	GunID    int64
+	EnergyWh int64
+	StartAt  string
+}
+
+// maxSessionPowerW 单笔充电可接受的最大功率上限（瓦）。
+// 主流直流快充最大 360kW，取 400kW 留余量；用于挡住伪造的超大电量。
+const maxSessionPowerW = 400_000
+
+// maxEnergyToleranceWh 电量合理性校验的固定容差（Wh）。
+// 桩端与平台采样时刻存在偏差，且桩端可能在平台建单前已开始计量。
+const maxEnergyToleranceWh = 50_000
+
+// maxOrderEnergyWh 单笔订单的电量绝对上限（Wh），即 2000 kWh。
+// 即使速率校验被绕过，也不可能把电表写成 0xFFFFFFFF 那种荒谬值。
+const maxOrderEnergyWh = 2_000_000
+
+// plausibleEnergy 校验上送电量是否合理：
+//  1. 不小于订单已记录的电量（本次充电的累计电量单调不减）；
+//  2. 不超过单笔订单绝对上限；
+//  3. 增量不超过「已充电时长 × 最大功率 + 容差」，挡住短时间内暴涨的伪造值。
+func plausibleEnergy(prevWh, newWh int64, startAt string) bool {
+	if newWh < prevWh {
+		return false
+	}
+	if newWh > maxOrderEnergyWh {
+		return false
+	}
+	if newWh == prevWh {
+		return true
+	}
+	elapsed := time.Since(parseTime(startAt))
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	limit := int64(float64(elapsed.Seconds())*maxSessionPowerW/1000) + maxEnergyToleranceWh
+	return newWh-prevWh <= limit
+}
+
+func parseTime(s string) time.Time {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Now()
+}
+
+// matchOrder 定位 0x13/0x3B 报文对应的在充订单。
+//
+// 交易流水号由平台产生（0x34 启机命令下发），桩端在 0x13/0x3B 中原样回传，
+// 因此它天然把一笔交易绑定到一笔具体订单，是防止「伪造他人订单电量」的关键。
+// 绑定规则：
+//   - 平台已下发流水号（orders.trade_no 非空）时，桩端回传的流水号必须完全一致，
+//     否则判定为过期/伪造交易，拒绝；
+//   - 平台未下发流水号（桩端自行启动，例如卡鉴权）时，才退化为「该枪上唯一一笔在充订单」；
+//   - 该枪存在多笔在充订单且无法用流水号唯一命中时，直接拒绝，避免张冠李戴。
+func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int) (orderRef, error) {
+	var gunID int64
+	if err := g.DB.QueryRow(`SELECT g.id FROM guns g JOIN piles p ON p.id=g.pile_id
+		WHERE p.device_no=? AND g.gun_no=?`, deviceNo, gunNo).Scan(&gunID); err != nil {
+		return orderRef{}, err
+	}
+	rows, err := g.DB.Query(`SELECT id,gun_id,energy_wh,start_at,trade_no FROM orders
+		WHERE gun_id=? AND status IN ('charging','pending_settle') ORDER BY id DESC LIMIT 5`, gunID)
+	if err != nil {
+		return orderRef{}, err
+	}
+	defer rows.Close()
+	var list []orderRef
+	var tradeNos []string
+	for rows.Next() {
+		var r orderRef
+		var tradeNo string
+		if rows.Scan(&r.ID, &r.GunID, &r.EnergyWh, &r.StartAt, &tradeNo) == nil {
+			list = append(list, r)
+			tradeNos = append(tradeNos, tradeNo)
+		}
+	}
+	if len(list) == 0 {
+		return orderRef{}, errors.New("no active order for gun")
+	}
+	// 有多笔在充订单时，只接受流水号唯一命中的那一笔。
+	if len(list) > 1 {
+		for i, r := range list {
+			if tradeNos[i] != "" && flow != "" && tradeNos[i] == flow {
+				return r, nil
+			}
+		}
+		return orderRef{}, errors.New("multiple active orders and flow number did not match")
+	}
+	r, tradeNo := list[0], tradeNos[0]
+	if tradeNo != "" {
+		// 平台已下发流水号，桩端必须原样回传。
+		if flow == "" || tradeNo != flow {
+			return orderRef{}, fmt.Errorf("flow number mismatch: want %s got %s", tradeNo, flow)
+		}
+		return r, nil
+	}
+	// 平台未下发流水号（桩端自行启动），只能按唯一在充订单匹配。
+	g.log.Printf("order %d matched without flow number (pile=%s gun=%d flow=%q)", r.ID, deviceNo, gunNo, flow)
+	return r, nil
 }
 
 // handleTelemetry 0x13：交易流水号16B + 桩编号7B + 枪号1B + 状态1B + 归位1B + 插枪1B +
 // 输出电压2B + 输出电流2B + 枪线温度1B + 枪线编码8B + SOC1B + 电池温度1B +
 // 累计充电时间2B + 剩余时间2B + 充电度数4B(0.0001度) + 计损充电度数4B +
 // 已充金额4B + 硬件故障2B = 60 字节。
-func (g *Gateway) handleTelemetry(f Frame) {
+func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 	b := f.Body
 	if len(b) < 60 {
 		return
 	}
 	// 0x13 的桩号位于流水号之后（偏移 16），不是帧首，不能用 f.DeviceNo。
-	deviceNo, err := g.resolvePile(bcdToNo(b[16:23]))
+	reportNo := bcdToNo(b[16:23])
+	deviceNo, err := g.resolvePile(reportNo)
 	if err != nil {
+		return
+	}
+	// 连接绑定：报文桩号必须与本连接登录的桩一致。
+	// 协议无设备密钥，登录本身不构成强认证，但这条约束能挡住
+	// 「用一个连接冒用其它桩号」的写入。
+	if dc.deviceNo == "" || dc.deviceNo != deviceNo {
+		g.log.Printf("telemetry rejected: pile %s != connection pile %s", deviceNo, dc.deviceNo)
 		return
 	}
 	gunNo := byteFromBCD(b[23])
 	if gunNo <= 0 {
 		gunNo = 1
 	}
-	// 表计电量（kWh×10000）转 Wh：0.0001 kWh = 0.1 Wh。损耗由平台统一计算，不用桩端计损值。
-	energyWh := int64(leUint32(b[46:50]) / 10)
-	var gunID int64
-	if err := g.DB.QueryRow(`SELECT g.id FROM guns g JOIN piles p ON p.id=g.pile_id
-		WHERE p.device_no=? AND g.gun_no=?`, deviceNo, gunNo).Scan(&gunID); err != nil {
+	flow := bcdToNo(b[0:16])
+	order, err := g.matchOrder(flow, deviceNo, gunNo)
+	if err != nil {
+		g.log.Printf("telemetry rejected: no matching order (pile=%s gun=%d flow=%q): %v", deviceNo, gunNo, flow, err)
 		return
 	}
-	var orderID int64
-	if err := g.DB.QueryRow(`SELECT id FROM orders WHERE gun_id=? AND status='charging' ORDER BY id DESC LIMIT 1`, gunID).Scan(&orderID); err != nil {
+	// 表计电量（kWh×10000）转 Wh：0.0001 kWh = 0.1 Wh。损耗由平台统一计算，不用桩端计损值。
+	energyWh := int64(leUint32(b[46:50]) / 10)
+	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
+		g.log.Printf("telemetry rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
 		return
 	}
 	at := nowStr()
-	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,last_report_at=? WHERE id=?`, energyWh, at, orderID)
-	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, orderID, at, energyWh)
+	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,last_report_at=? WHERE id=?`, energyWh, at, order.ID)
+	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, order.ID, at, energyWh)
+	// 其余诊断字段早期全部丢弃，现场无法判断桩端为何停充、SOC 与电流是否正常。
+	// 这里解析并记录到日志，供与桩端对账与故障排查使用。
+	gunStatus := b[24]
+	plugged := b[26]
+	voltage := leUint16(b[27:29])
+	current := leUint16(b[29:31])
+	soc := b[40]
+	fault := leUint16(b[58:60])
+	paidAmount := leUint32(b[54:58])
+	if fault != 0 || gunStatus != 0x01 {
+		// 状态非「充电中」或存在硬件故障位时才记录，正常高频上报不刷日志。
+		g.log.Printf("telemetry diag: order=%d pile=%s gun=%d status=0x%02X plug=0x%02X "+
+			"volt=%dV curr=%dA soc=%d%% paid=%d fault=0x%04X",
+			order.ID, deviceNo, gunNo, gunStatus, plugged, voltage, current, soc, paidAmount, fault)
+	}
 }
 
-// handleTransaction 0x3B -> 0x40：交易记录确认。取计损总电量（偏移 116，0.0001 度）作为订单最终电量。
-func (g *Gateway) handleTransaction(conn net.Conn, f Frame) {
+// handleTransaction 0x3B -> 0x40：交易记录确认。
+// 云快充 V1.6 字段布局（body 偏移，均为 0.0001 度）：总电量(表计) 在 112..116，
+// 计损总电量在 116..120。协议要求平台用「表计电量」更新 energy_wh，
+// 损耗由平台按场站 loss_percent 统一叠加，桩端计损值不得重复计入。
+//
+// 0x40 应答体 = 交易流水号(16B) + 确认结果(1B)，0x00 成功 / 0x01 非法账单。
+// 协议 8.7：桩端收到「结算成功」即删除本地账单。因此必须先完成业务校验再应答，
+// 校验不通过一律回 0x01，避免「桩端删了账单、平台没记录」造成账单永久丢失。
+func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 	b := f.Body
 	if len(b) < 158 {
 		return
 	}
-	g.reply(conn, f, 0x40, append(append([]byte(nil), b[:16]...), 0x00)) // 流水号原样回显 + 结果 0x00
-
-	deviceNo, err := g.resolvePile(bcdToNo(b[16:23]))
+	ack := func(result byte) {
+		body := append(append([]byte(nil), b[:16]...), result)
+		g.reply(dc, f, 0x40, body)
+	}
+	// 0x3B 的桩号在流水号之后（偏移 16），不是帧首，不能用 f.DeviceNo。
+	reportNo := bcdToNo(b[16:23])
+	deviceNo, err := g.resolvePile(reportNo)
 	if err != nil {
+		g.log.Printf("transaction rejected: unknown pile %q", reportNo)
+		ack(0x01)
+		return
+	}
+	if dc.deviceNo == "" || dc.deviceNo != deviceNo {
+		g.log.Printf("transaction rejected: pile %s != connection pile %s", deviceNo, dc.deviceNo)
+		ack(0x01)
 		return
 	}
 	gunNo := byteFromBCD(b[23])
-	energyWh := int64(leUint32(b[116:120]) / 10)
-	var gunID int64
-	if err := g.DB.QueryRow(`SELECT g.id FROM guns g JOIN piles p ON p.id=g.pile_id
-		WHERE p.device_no=? AND g.gun_no=?`, deviceNo, gunNo).Scan(&gunID); err != nil {
+	flow := bcdToNo(b[0:16])
+	order, err := g.matchOrder(flow, deviceNo, gunNo)
+	if err != nil {
+		g.log.Printf("transaction rejected: no matching order (pile=%s gun=%d flow=%q): %v", deviceNo, gunNo, flow, err)
+		ack(0x01)
 		return
 	}
-	var orderID int64
-	if err := g.DB.QueryRow(`SELECT id FROM orders WHERE gun_id=? AND status='charging' ORDER BY id DESC LIMIT 1`, gunID).Scan(&orderID); err != nil {
+	energyWh := int64(leUint32(b[112:116]) / 10) // 表计总电量；损耗由平台统一计算
+	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
+		g.log.Printf("transaction rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
+		ack(0x01)
 		return
 	}
-	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,end_at=? WHERE id=?`, energyWh, nowStr(), orderID)
+	at := nowStr()
+	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,end_at=?,status='pending_settle' WHERE id=?`, energyWh, at, order.ID)
+	// 交易记录同样是电量快照，写入以保证最后一段按分时费率计费。
+	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, order.ID, at, energyWh)
+	ack(0x00)
+	// 桩端上报的消费金额、交易标识、停止原因早期全部丢弃，
+	// 现场出现「桩屏金额与平台账单不一致」时没有任何可比对的数据。
+	// 这里解析出来记入日志，供人工对账。金额单位按协议为 0.0001 元。
+	pileAmount := leUint32(b[120:124])
+	tradeFlag := b[141]
+	stopReason := b[149]
+	g.log.Printf("transaction accepted: order=%d pile=%s gun=%d energy=%dWh "+
+		"pileAmount=%d(0.0001元) tradeFlag=0x%02X stopReason=0x%02X",
+		order.ID, deviceNo, gunNo, energyWh, pileAmount, tradeFlag, stopReason)
+}
+
+// commandResult 解析应答帧里的「结果码 + 原因码」。
+//
+// 云快充 V1.6 各应答帧的结果码位置并不统一：
+//   - 0x33 启机回复：流水号(16) + 桩号(7) + 枪号(1) + 结果(1) + 原因(1) → 偏移 24
+//   - 0x35 停机回复：桩号(7) + 枪号(1) + 结果(1) + 原因(1)              → 偏移 8
+//   - 0x57 计费模型应答：桩号(7) + 结果(1)                              → 偏移 7
+//   - 0x91 重启应答：桩号(7) + 结果(1)                                  → 偏移 7
+//
+// 早期实现完全不解析结果码，导致「启动失败」与「启动成功」在平台侧完全等价：
+// 指令被标记为已确认，订单却永远停在 charging，用户看到钱在扣、电没充。
+func commandResult(cmd byte, body []byte) (result byte, reason byte, ok bool) {
+	var off int
+	switch cmd {
+	case 0x33:
+		off = 24
+	case 0x35:
+		off = 8
+	case 0x57, 0x91:
+		off = 7
+	default:
+		return 0, 0, false
+	}
+	if len(body) <= off {
+		return 0, 0, false
+	}
+	result = body[off]
+	if len(body) > off+1 {
+		reason = body[off+1]
+	}
+	return result, reason, true
 }
 
 func (g *Gateway) ackDeviceCommand(f Frame, command string) {
-	_, _ = g.DB.Exec(`UPDATE device_commands SET status='acked',acked_at=? WHERE device_no=? AND command=? AND status IN ('pending','sent') ORDER BY id DESC LIMIT 1`,
-		nowStr(), f.DeviceNo, strings.ToUpper(command))
+	// 0x33 启机回复的消息体 = 流水号(16B) + 桩号(7B, 偏移16) + 枪号 + 结果 + 原因。
+	// 其他应答（0x35/0x57/0x91）桩号在帧首。取错会让 START 指令永不确认、反复补发。
+	deviceNo := f.DeviceNo
+	if strings.ToUpper(command) == "START" && len(f.Body) >= 23 {
+		deviceNo = bcdToNo(f.Body[16:23])
+	}
+	if deviceNo == "" {
+		return
+	}
+	// 结果码非 0 表示桩端执行失败，指令不能标记为已确认 ——
+	// 否则平台以为成功了，实际订单永远停在 charging。
+	status := "acked"
+	result, reason, hasResult := commandResult(f.Cmd, f.Body)
+	if hasResult && result != 0x00 {
+		status = "failed"
+	}
+	// 注意：SQLite 的 UPDATE 不支持「ORDER BY ... LIMIT」直接跟在 WHERE 之后
+	// （modernc/sqlite 未启用 UPDATE_DELETE_LIMIT 扩展），直接写会报语法错误，
+	// 而错误一旦被吞掉，指令就会永远停在 sent 状态、无法确认也不会重发。
+	// 这里用子查询选出目标 id，再按主键更新。
+	res, err := g.DB.Exec(`UPDATE device_commands SET status=?,acked_at=? WHERE id=(
+			SELECT id FROM device_commands WHERE device_no=? AND command=? AND status IN ('pending','sent')
+			ORDER BY id DESC LIMIT 1)`,
+		status, nowStr(), deviceNo, strings.ToUpper(command))
+	if err != nil {
+		g.log.Printf("ack %s for %s failed: %v", command, deviceNo, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if status == "failed" {
+			g.log.Printf("command %s FAILED by pile %s (result=0x%02X reason=0x%02X)", command, deviceNo, result, reason)
+			g.failStartedOrder(f, deviceNo)
+		} else {
+			g.log.Printf("command %s acked by pile %s", command, deviceNo)
+		}
+	}
+}
+
+// failStartedOrder 处理桩端「启机失败」：把平台已建但实际未开始充电的订单关闭，
+// 枪状态回置为空闲。否则订单永远停在 charging，用户余额被挂起却无电可充。
+func (g *Gateway) failStartedOrder(f Frame, deviceNo string) {
+	if f.Cmd != 0x33 || len(f.Body) < 24 {
+		return
+	}
+	flow := bcdToNo(f.Body[:16])
+	gunNo := byteFromBCD(f.Body[23])
+	var orderID int64
+	err := g.DB.QueryRow(`SELECT id FROM orders WHERE trade_no=? AND status='charging'`, flow).Scan(&orderID)
+	if err != nil {
+		// 平台尚未下发流水号时，按枪位兜底匹配该桩该枪唯一在充订单。
+		err = g.DB.QueryRow(`SELECT o.id FROM orders o JOIN guns g ON g.id=o.gun_id JOIN piles p ON p.id=g.pile_id
+			WHERE p.device_no=? AND g.gun_no=? AND o.status='charging' ORDER BY o.id DESC LIMIT 1`, deviceNo, gunNo).Scan(&orderID)
+		if err != nil {
+			return
+		}
+	}
+	_, _ = g.DB.Exec(`UPDATE orders SET status='stopped',end_at=? WHERE id=? AND status='charging'`, nowStr(), orderID)
+	_, _ = g.DB.Exec(`UPDATE guns SET status='idle' WHERE id=(
+		SELECT gun_id FROM orders WHERE id=?) AND status='charging'`, orderID)
+	g.log.Printf("order %d closed: pile %s refused to start (result=0x%02X)", orderID, deviceNo, f.Body[24])
 }
 
 // tariffModel 生成 0x0A/0x58 计费模型消息体：
@@ -273,19 +587,34 @@ func (g *Gateway) tariffModel(deviceNo string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	periods := map[string]tariffPeriod{
+	// rateByName 是协议 0x0A 的四档费率表（尖/峰/平/谷），每个名称只能承载
+	// 一个价格 —— 这是协议本身的限制（费率号 0~3 只能映射到四档）。
+	rateByName := map[string]tariffPeriod{
 		"尖": {name: "尖", price: defPrice, service: defService},
 		"峰": {name: "峰", price: defPrice, service: defService},
 		"平": {name: "平", price: defPrice, service: defService},
 		"谷": {name: "谷", price: defPrice, service: defService},
 	}
+	// segPeriods 保留全部时段（含同名多段），供 48 段费率号按时间映射使用。
+	// 早期实现用 map 按名称索引，同名时段互相覆盖，导致第一段的时间范围整个丢失，
+	// 桩屏把那段显示成默认平段价，与平台按时间匹配算出的账单对不上（钱款争议）。
+	// 平台侧 calcCharge 用的是 slice，两边必须保持一致。
+	var segPeriods []tariffPeriod
 	rows, err := g.DB.Query(`SELECT period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh
 		FROM station_tariffs WHERE station_id=? AND enabled=1 ORDER BY id`, stationID)
 	if err == nil {
 		for rows.Next() {
 			var p tariffPeriod
 			if rows.Scan(&p.name, &p.start, &p.end, &p.price, &p.service) == nil {
-				periods[p.name] = p
+				segPeriods = append(segPeriods, p)
+				if old, ok := rateByName[p.name]; ok && (old.price != p.price || old.service != p.service) {
+					// 配置入口已禁止同名不同价，这里出现说明是旧库遗留脏数据。
+					// 协议只能下发一档费率，桩屏价会与平台账单不一致，需尽快修正场站资费。
+					g.log.Printf("pile %s station %d: duplicated period %q with different price (%d/%d -> %d/%d), "+
+						"protocol can only carry one rate per name", deviceNo, stationID, p.name,
+						old.price, old.service, p.price, p.service)
+				}
+				rateByName[p.name] = p
 			}
 		}
 		rows.Close()
@@ -294,25 +623,20 @@ func (g *Gateway) tariffModel(deviceNo string) ([]byte, error) {
 	out := append([]byte(nil), noToBCD(deviceNo, 7)...)
 	out = append(out, 0x01, 0x00) // 计费模型编号固定 0100
 	for _, name := range []string{"尖", "峰", "平", "谷"} {
-		p := periods[name]
+		p := rateByName[name]
 		out = append(out, putLE32(uint32(p.price*1000))...)
 		out = append(out, putLE32(uint32(p.service*1000))...)
 	}
-	// 计损比例：协议单位百分比整数。平台侧已按 loss_percent 放大计费电量，
-	// 设备侧下发同值，使桩屏幕显示与平台账单一致。
-	lossInt := int(loss + 0.5)
-	if lossInt < 0 {
-		lossInt = 0
-	}
-	if lossInt > 100 {
-		lossInt = 100
-	}
-	out = append(out, byte(lossInt))
+	// 计损比例：云快充 V1.6 名词解释明确「目前平台不支持计损功能，计损比例置 0」。
+	// 损耗是平台侧计费策略（settleOrder 按 loss_percent 叠加），若下发非零，
+	// 桩端会上送已放大的计损电量，造成双重放大。故此处固定置 0，符合协议。
+	_ = loss // 保留变量以维持查询字段结构；设备侧不使用计损
+	out = append(out, 0x00)
 
 	for i := 0; i < 48; i++ { // 48 个半小时段，00:00 起
 		code := byte(2) // 默认平段
 		if mode == "tou" {
-			if p := periodAtMin(i*30, periods); p != "" {
+			if p := periodAtMin(i*30, segPeriods); p != "" {
 				switch p {
 				case "尖":
 					code = 0
@@ -335,22 +659,27 @@ type tariffPeriod struct {
 	price, service   int64
 }
 
-func periodAtMin(minute int, periods map[string]tariffPeriod) string {
-	for _, name := range []string{"尖", "峰", "平", "谷"} {
-		p, ok := periods[name]
-		if !ok || p.start == "" || p.end == "" {
+// periodAtMin 返回指定分钟所属的时段名称；未命中返回 ""。
+// 按 slice 顺序逐个匹配（配置已保证时段不重叠，故至多命中一个）。
+func periodAtMin(minute int, periods []tariffPeriod) string {
+	for _, p := range periods {
+		if p.start == "" || p.end == "" {
 			continue
 		}
 		s, e := hhmmMin(p.start), hhmmMin(p.end)
+		// 与服务端 endBound 一致：XX:59 视为覆盖到该分钟结束（+1 分钟）。
+		if e >= 0 && strings.HasSuffix(strings.TrimSpace(p.end), ":59") {
+			e++
+		}
 		if s < 0 || e < 0 || s == e {
 			continue
 		}
 		if e > s {
 			if minute >= s && minute < e {
-				return name
+				return p.name
 			}
 		} else if minute >= s || minute < e { // 跨天
-			return name
+			return p.name
 		}
 	}
 	return ""
@@ -363,8 +692,14 @@ func hhmmMin(s string) int {
 	}
 	h, e1 := strconv.Atoi(s[:2])
 	m, e2 := strconv.Atoi(s[3:])
-	if e1 != nil || e2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+	if e1 != nil || e2 != nil || h < 0 || h > 24 || m < 0 || m > 59 {
 		return -1
+	}
+	if h == 24 {
+		if m != 0 {
+			return -1 // 仅允许 24:00 表示全天结束
+		}
+		return 1440
 	}
 	return h*60 + m
 }
@@ -390,21 +725,28 @@ func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 	if deviceNo == "" {
 		return false
 	}
-	seq := g.nextSeq()
+	g.mu.Lock()
+	conn := g.conns[deviceNo]
+	g.mu.Unlock()
+	// 序列号按连接分配（协议要求每连接从 0 递增），必须在拿到连接之后取。
+	seq := uint16(0)
+	if conn != nil {
+		seq = conn.nextSeq()
+	}
 	body, err := g.commandBody(deviceNo, gunCode, command, payload, seq)
 	if err != nil {
 		g.log.Printf("build command %s: %v", command, err)
 		return false
 	}
-	g.mu.Lock()
-	conn := g.conns[deviceNo]
-	g.mu.Unlock()
 	if conn != nil {
-		if _, err = conn.Write(buildFrame(commandByte(command), seq, body)); err == nil {
+		if err = conn.write(commandByte(command), seq, body); err == nil {
 			return true
 		}
+		g.log.Printf("send %s to %s failed: %v", command, deviceNo, err)
 		g.mu.Lock()
-		delete(g.conns, deviceNo)
+		if g.conns[deviceNo] == conn {
+			delete(g.conns, deviceNo)
+		}
 		g.mu.Unlock()
 	}
 	_, _ = g.DB.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,status,created_at)
@@ -471,12 +813,13 @@ func (g *Gateway) flushPending(deviceNo string) {
 		return
 	}
 	for _, c := range cmds {
-		seq := g.nextSeq()
+		seq := conn.nextSeq()
 		body, err := g.commandBody(deviceNo, c.gun, c.name, c.payload, seq)
 		if err != nil {
 			continue
 		}
-		if _, err = conn.Write(buildFrame(commandByte(c.name), seq, body)); err != nil {
+		if err = conn.write(commandByte(c.name), seq, body); err != nil {
+			g.log.Printf("flush %s to %s failed: %v", c.name, deviceNo, err)
 			return
 		}
 		_, _ = g.DB.Exec(`UPDATE device_commands SET status='sent',acked_at=? WHERE id=?`, nowStr(), c.id)
