@@ -201,6 +201,7 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userID int64
+	existingUser := false
 	err := a.DB.QueryRow(`SELECT id FROM users WHERE phone=?`, req.Phone).Scan(&userID)
 	if err == sql.ErrNoRows {
 		if req.Password == "" {
@@ -222,16 +223,31 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		writeErr(w, err)
 		return
-	} else if req.Email != "" {
-		_, _ = a.DB.Exec(`UPDATE users SET email=? WHERE id=?`, req.Email, userID)
+	} else {
+		existingUser = true
 	}
 
 	// 跨租户复用同一手机号：需完整输入一次手机号确认，防止误把他人加到本租户。
+	// 确认校验必须发生在任何写操作之前 —— 否则即使这里返回 409，
+	// 上面/下面的邮箱改写也已经生效，别人的通知邮件会被投递到攻击者邮箱。
 	if role == "user" {
 		var otherTenants int
 		_ = a.DB.QueryRow(`SELECT COUNT(*) FROM tenant_users WHERE user_id=? AND tenant_id<>?`, userID, tenantID).Scan(&otherTenants)
 		if otherTenants > 0 && strings.TrimSpace(req.ConfirmPhone) != req.Phone {
 			writeErr(w, fail(409, "该手机号已在其他租户存在，请再次完整输入手机号 "+req.Phone+" 以确认创建"))
+			return
+		}
+	}
+
+	// 已存在的用户才考虑改邮箱；改邮箱属于全局主档操作，
+	// 非超管不得改动 —— 否则租户 A 的管理员能把租户 B 用户的邮箱改掉。
+	if existingUser && req.Email != "" {
+		if current(r).Role != "super" {
+			writeErr(w, fail(403, "邮箱为全局信息，仅平台超管可修改"))
+			return
+		}
+		if _, _ = a.DB.Exec(`UPDATE users SET email=? WHERE id=?`, req.Email, userID); err != nil {
+			writeErr(w, err)
 			return
 		}
 	}
@@ -299,22 +315,49 @@ func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
 	if req.Status == "" {
 		req.Status = "active"
 	}
-	if _, err = a.DB.Exec(`UPDATE users SET email=?,name=?,status=? WHERE id=?`, req.Email, req.Name, req.Status, id); err != nil {
-		writeErr(w, err)
-		return
+	s := current(r)
+	// 非超管只能操作本租户关联的用户：先校验归属，避免越权改他人全局主档。
+	if s.Role != "super" {
+		var exists int64
+		if err = a.DB.QueryRow(`SELECT id FROM tenant_users WHERE user_id=? AND tenant_id=?`, id, s.TenantID).Scan(&exists); err != nil {
+			writeErr(w, fail(404, "用户不存在"))
+			return
+		}
 	}
-	if current(r).Role == "super" {
+	// users 是全局主档：姓名/邮箱/状态被所有租户共享。
+	// 若允许租户管理员改写，就会出现「租户 A 停用用户 → 该用户在租户 B 也无法登录」
+	// 这类跨租户影响。因此全局字段仅超管可改；非超管只能改本租户的关联状态。
+	globalWritable := s.Role == "super"
+	if !globalWritable {
+		if req.Email != "" || req.Name != "" {
+			writeErr(w, fail(403, "姓名与邮箱为全局信息，仅平台超管可修改"))
+			return
+		}
+	}
+	if globalWritable {
+		if _, err = a.DB.Exec(`UPDATE users SET email=?,name=?,status=? WHERE id=?`, req.Email, req.Name, req.Status, id); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if globalWritable {
 		_, err = a.DB.Exec(`UPDATE tenant_users SET status=? WHERE user_id=?`, req.Status, id)
 	} else {
-		_, err = a.DB.Exec(`UPDATE tenant_users SET status=? WHERE user_id=? AND tenant_id=?`, req.Status, id, current(r).TenantID)
+		_, err = a.DB.Exec(`UPDATE tenant_users SET status=? WHERE user_id=? AND tenant_id=?`, req.Status, id, s.TenantID)
 	}
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	if req.Status != "active" {
-		_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+		if globalWritable {
+			_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
+		} else {
+			// 只踢掉本租户的会话，不影响该用户在其他租户的登录态。
+			_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=? AND tenant_id=?`, id, s.TenantID)
+		}
 	}
+	a.logf("user updated id=%d by role=%s tenant=%d status=%s", id, s.Role, s.TenantID, req.Status)
 	writeJSON(w, http.StatusOK, true)
 }
 

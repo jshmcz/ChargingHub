@@ -12,8 +12,11 @@ func (a *App) Routes() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /api/login", a.login)
+	mux.HandleFunc("GET /api/health", a.healthz)
+	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("GET /api/me", a.requireAuth(a.me))
 	mux.HandleFunc("POST /api/logout", a.requireAuth(a.logout))
+	mux.HandleFunc("PUT /api/me/password", a.requireAuth(a.changePassword))
 
 	tenantManage := requireRoles("tenant_admin", "operator")
 	tenantAdmin := requireRoles("tenant_admin")
@@ -26,6 +29,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/users", a.requireAuth(userCreate(a.createUser)))
 	mux.HandleFunc("GET /api/users", a.requireAuth(tenantManage(a.listUsers)))
 	mux.HandleFunc("PUT /api/users/{id}", a.requireAuth(tenantManage(a.updateUser)))
+	mux.HandleFunc("POST /api/users/{id}/password", a.requireAuth(tenantManage(a.resetPassword)))
 
 	mux.HandleFunc("GET /api/stations", a.requireAuth(a.listStations))
 	mux.HandleFunc("POST /api/stations", a.requireAuth(tenantManage(a.createStation)))
@@ -34,7 +38,6 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/piles", a.requireAuth(a.listPiles))
 	mux.HandleFunc("POST /api/piles", a.requireAuth(tenantManage(a.createPile)))
 	mux.HandleFunc("PUT /api/piles/{id}", a.requireAuth(tenantManage(a.updatePile)))
-	mux.HandleFunc("POST /api/piles/{id}/regenerate-secret", a.requireAuth(tenantManage(a.regenerateSecret)))
 	mux.HandleFunc("GET /api/guns", a.requireAuth(a.listGuns))
 	mux.HandleFunc("GET /api/gun/by-token", a.requireAuth(a.gunByToken))
 	mux.HandleFunc("GET /api/guns/{id}/qrcode", a.requireAuth(tenantManage(a.gunQrcode)))
@@ -66,14 +69,42 @@ func (a *App) Routes() http.Handler {
 
 	mux.HandleFunc("/", a.static())
 
-	return cors(mux)
+	return a.cors(mux)
 }
 
-func cors(next http.Handler) http.Handler {
+// cors 处理跨域与基础安全响应头。
+//
+// 此前固定返回 Access-Control-Allow-Origin: *，任意站点都能跨域调用 API；
+// 若 token 泄漏到前端存储，恶意页面可直接读写数据。改为可配白名单：
+// 设置 CORS_ORIGIN（逗号分隔）后只允许这些来源；未设置时保持不限制
+// （内网自用场景），但会带上 Vary 头避免缓存串味。
+func (a *App) cors(next http.Handler) http.Handler {
+	allowed := map[string]bool{}
+	for _, o := range strings.Split(a.Cfg.CORSOrigin, ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			allowed[o] = true
+		}
+	}
+	allowAll := len(allowed) == 0
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		switch {
+		case allowAll:
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		case origin != "" && allowed[origin]:
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+
+		// 基础安全响应头：防点击劫持、防 MIME 嗅探、限制引用来源。
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

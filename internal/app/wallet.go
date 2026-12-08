@@ -214,6 +214,10 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		writeErr(w, fail(400, "金额必须大于 0"))
 		return
 	}
+	if req.Amount > maxWalletAmountCents {
+		writeErr(w, fail(400, "单次金额超出上限"))
+		return
+	}
 	s := current(r)
 	tenantID, err := scopeTenant(r, req.TenantID)
 	if err != nil {
@@ -242,8 +246,11 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// 幂等查询按租户 + 单号：biz_no 曾是全局唯一，租户 A 抢占某单号后，
+	// 租户 B 的同号退款会命中这里并被当成「重复提交」直接返回成功，
+	// 但用户实际一分钱没收到。改为租户内唯一后，此处必须带上 tenant_id。
 	var existing int64
-	if err = a.DB.QueryRow(`SELECT id FROM wallet_ledgers WHERE biz_no=?`, bizNo).Scan(&existing); err == nil {
+	if err = a.DB.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&existing); err == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"id": existing, "duplicate": true})
 		return
 	}
@@ -298,6 +305,8 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"balanceCents": after, "bizNo": bizNo})
+	a.logf("wallet %s tenant=%d user=%d amount=%d balance=%d->%d bizNo=%s operator=%d",
+		kind, tenantID, req.UserID, amount, balance, after, bizNo, s.UserID)
 
 	var subject string
 	if kind == "recharge" {

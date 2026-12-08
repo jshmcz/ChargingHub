@@ -38,6 +38,12 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           a.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// 其余超时同样必要：只有 ReadHeaderTimeout 时，慢速发送 body 的
+		// 连接可以长期占用 goroutine，构成 Slowloris 型资源耗尽。
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   60 * time.Second,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20, // 1MB
 	}
 	go func() {
 		log.Printf("HTTP server listening on %s", srv.Addr)

@@ -3,12 +3,16 @@ package app
 import (
 	"crypto/tls"
 	"mime"
+	"net"
 	"net/http"
 	"net/smtp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// smtpDialTimeout SMTP 连接与读写超时。
+const smtpDialTimeout = 15 * time.Second
 
 type notifyJob struct {
 	ID       int64
@@ -214,32 +218,53 @@ func (a *App) sendNotify(job notifyJob) {
 	password := a.decrypt(passwordEnc)
 	addr := host + ":" + strconv.Itoa(port)
 	var client *smtp.Client
+	// SMTP 连接必须带超时：DB 是单连接池（SetMaxOpenConns(1)），
+	// 邮件服务器不可达时若无限等待，通知 goroutine 会一直占着唯一那条连接，
+	// 整个服务随之不可用。
+	dialer := &net.Dialer{Timeout: smtpDialTimeout}
 	switch encryption {
 	case "ssl":
-		conn, terr := tls.Dial("tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		conn, terr := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 		if terr != nil {
 			a.markNotify(job.ID, "failed", terr.Error())
 			return
 		}
 		client, err = smtp.NewClient(conn, host)
-	case "starttls":
-		client, err = smtp.Dial(addr)
-		if err == nil {
-			err = client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-		}
 	default:
-		client, err = smtp.Dial(addr)
+		// 用带超时的 net.Dial 建立连接后再交给 smtp.NewClient：
+		// smtp.Dial 内部用的是无超时的 net.Dial，服务器不可达时会长时间挂起，
+		// 而 DB 是单连接池，那样会把整个服务拖死。
+		rawConn, derr := dialer.Dial("tcp", addr)
+		if derr != nil {
+			a.markNotify(job.ID, "failed", derr.Error())
+			return
+		}
+		client, err = smtp.NewClient(rawConn, host)
 	}
 	if err != nil {
 		a.markNotify(job.ID, "failed", err.Error())
 		return
 	}
 	defer client.Close()
+	if encryption == "starttls" {
+		if err = client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+			a.markNotify(job.ID, "failed", err.Error())
+			return
+		}
+	}
 	if username != "" {
 		if err = client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
 			a.markNotify(job.ID, "failed", err.Error())
 			return
 		}
+	}
+	// 邮件头必须过滤 CR/LF：租户可配置 from，若不校验就能注入
+	// "a@b.com\r\nBcc: victim@x.com"，让平台向任意地址盲发邮件。
+	from = sanitizeMailHeader(from)
+	email = sanitizeMailHeader(email)
+	if from == "" || email == "" {
+		a.markNotify(job.ID, "failed", "发件人或收件人地址不合法")
+		return
 	}
 	if err = client.Mail(from); err != nil {
 		a.markNotify(job.ID, "failed", err.Error())
@@ -254,7 +279,7 @@ func (a *App) sendNotify(job notifyJob) {
 		a.markNotify(job.ID, "failed", err.Error())
 		return
 	}
-	msg := "From: " + from + "\r\nTo: " + email + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", job.Subject) +
+	msg := "From: " + from + "\r\nTo: " + email + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", sanitizeMailHeader(job.Subject)) +
 		"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + job.Body + "\r\n"
 	if _, err = wc.Write([]byte(msg)); err != nil {
 		_ = wc.Close()
@@ -272,4 +297,22 @@ func (a *App) sendNotify(job notifyJob) {
 func (a *App) markNotify(id int64, status, errText string) {
 	_, _ = a.DB.Exec(`UPDATE notifications SET status=?,error=?,sent_at=? WHERE id=?`,
 		status, errText, time.Now().Format(time.RFC3339), id)
+}
+
+// sanitizeMailHeader 去掉邮件头里的 CR/LF 与控制字符，防止邮件头注入。
+// 租户可配置 SMTP 发件人地址，若不校验就能通过换行追加 Bcc/Cc 等头，
+// 让平台向任意地址发送邮件。
+func sanitizeMailHeader(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == 0 {
+			continue
+		}
+		if r < 0x20 && r != '\t' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }

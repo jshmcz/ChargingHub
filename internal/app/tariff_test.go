@@ -94,7 +94,10 @@ func TestCalcChargeTouWithSnapshots(t *testing.T) {
 	// 11:00 累计 3000Wh  → 差 3000Wh 归峰段(10:00) → 电费 3000*200/1000=600，服务费 3000*100/1000=300
 	// 23:00 累计 5000Wh  → 差 2000Wh 归峰段(11:00) → 电费 400，服务费 200
 	// 00:30 累计 8000Wh  → 差 3000Wh 归谷段(23:00) → 电费 240，服务费 60
-	snaps := []struct{ at string; wh int64 }{
+	snaps := []struct {
+		at string
+		wh int64
+	}{
 		{"2026-01-01T10:00:00+08:00", 0},
 		{"2026-01-01T11:00:00+08:00", 3000},
 		{"2026-01-01T23:00:00+08:00", 5000},
@@ -206,5 +209,37 @@ func TestCalcChargeTouGapFills(t *testing.T) {
 	}
 	if bd.EnergyFeeCents != 3000*200/1000+2000*150/1000 || bd.ServiceFeeCents != 3000*100/1000+2000*50/1000 {
 		t.Fatalf("gap fill: %+v", bd)
+	}
+}
+
+// TestValidatePeriodsRejectsSameNameDifferentPrice 回归：同名时段价格必须一致。
+//
+// 云快充 0x0A 只尖/峰/平/谷四档费率槽，同名的两段若电价/服务费不同，
+// 桩屏只能显示其中一档，与平台按时间匹配算出的账单必然对不上。
+// 平台侧 calcCharge 用 slice 支持同名多段且价格不同，因此必须在配置入口拦住，
+// 否则「桩屏价 ≠ 扣费价」的钱款争议由平台独自承担。
+func TestValidatePeriodsRejectsSameNameDifferentPrice(t *testing.T) {
+	periods := []tariffPeriodReq{
+		{Name: "谷", Start: "00:00", End: "07:00", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 10},
+		{Name: "峰", Start: "07:00", End: "12:00", PriceCentsPerKWh: 58, ServiceCentsPerKWh: 10},
+		// 同名「峰」但价格不同 —— 协议无法表达，必须拒绝
+		{Name: "峰", Start: "12:00", End: "22:00", PriceCentsPerKWh: 88, ServiceCentsPerKWh: 10},
+		{Name: "谷", Start: "22:00", End: "24:00", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 10},
+	}
+	if err := validatePeriods(periods); err == nil {
+		t.Fatalf("same period name with different price should be rejected")
+	}
+}
+
+// TestValidatePeriodsAllowsSameNameSamePrice 同名同价必须放行（早峰/晚峰常见写法）。
+func TestValidatePeriodsAllowsSameNameSamePrice(t *testing.T) {
+	periods := []tariffPeriodReq{
+		{Name: "谷", Start: "00:00", End: "07:00", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 10},
+		{Name: "峰", Start: "07:00", End: "12:00", PriceCentsPerKWh: 58, ServiceCentsPerKWh: 10},
+		{Name: "峰", Start: "12:00", End: "22:00", PriceCentsPerKWh: 58, ServiceCentsPerKWh: 10},
+		{Name: "谷", Start: "22:00", End: "24:00", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 10},
+	}
+	if err := validatePeriods(periods); err != nil {
+		t.Fatalf("same period name with same price should be allowed, got: %v", err)
 	}
 }

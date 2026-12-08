@@ -1,10 +1,13 @@
 package app
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jshmcz/ChargingHub/internal/config"
@@ -60,8 +63,9 @@ CREATE TABLE IF NOT EXISTS wallet_ledgers (
   voucher_no TEXT NOT NULL DEFAULT '',
   remark TEXT NOT NULL DEFAULT '',
   operator_id INTEGER NOT NULL DEFAULT 0,
-  biz_no TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL
+  biz_no TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(tenant_id, biz_no)
 );
 CREATE INDEX IF NOT EXISTS idx_ledgers_wallet ON wallet_ledgers(wallet_id, id);
 CREATE TABLE IF NOT EXISTS stations (
@@ -101,8 +105,12 @@ CREATE TABLE IF NOT EXISTS piles (
   tenant_id INTEGER NOT NULL,
   station_id INTEGER NOT NULL,
   device_no TEXT NOT NULL UNIQUE,
-  secret TEXT NOT NULL,
+  -- status 是「设备连通状态」，只有三个取值：pending（从未接入）/ online（心跳正常）/ offline（心跳超时）。
+  -- 仅由设备网关（0x01 登录、0x03 心跳）与离线巡检写入，运营侧不得手工修改。
   status TEXT NOT NULL DEFAULT 'pending',
+  -- enabled 是「运营启用状态」：1=启用（可扫码、可下单），0=停用（拒绝新的充电启动）。
+  -- 与设备在线状态完全解耦，停用某桩不影响它继续上报心跳。
+  enabled INTEGER NOT NULL DEFAULT 1,
   notify_enabled INTEGER NOT NULL DEFAULT 1,
   last_seen_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
@@ -132,7 +140,8 @@ CREATE TABLE IF NOT EXISTS reservations (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL,
   started_at TEXT NOT NULL DEFAULT '',
-  closed_at TEXT NOT NULL DEFAULT ''
+  closed_at TEXT NOT NULL DEFAULT '',
+  postpone_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_res_pending ON reservations(status, start_at);
 CREATE TABLE IF NOT EXISTS orders (
@@ -258,6 +267,7 @@ func migrateColumns(db *sql.DB) error {
 		{"guns", "qr_token", "TEXT NOT NULL DEFAULT ''"},
 		{"device_commands", "gun_code", "TEXT NOT NULL DEFAULT ''"},
 		{"piles", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"piles", "enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"notifications", "gun_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"stations", "service_fee_cents_per_kwh", "INTEGER NOT NULL DEFAULT 0"},
 		{"stations", "loss_percent", "REAL NOT NULL DEFAULT 0"},
@@ -266,6 +276,7 @@ func migrateColumns(db *sql.DB) error {
 		{"orders", "service_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "tariff_detail", "TEXT NOT NULL DEFAULT ''"},
 		{"orders", "trade_no", "TEXT NOT NULL DEFAULT ''"},
+		{"reservations", "postpone_count", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)
@@ -281,7 +292,128 @@ func migrateColumns(db *sql.DB) error {
 	// gun_code / qr_token 的唯一索引（旧库可能没有）
 	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_guns_code ON guns(gun_code)`)
 	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_guns_token ON guns(qr_token)`)
+	// wallet_ledgers.biz_no 原为全局唯一：租户 A 抢先占用某单号后，
+	// 租户 B 的同号退款会命中幂等查询而被「吞掉」（用户实际收不到钱）。
+	// 改为租户内唯一。旧库的表级 UNIQUE 无法用 ALTER 改掉，需要重建表。
+	if err := migrateLedgerBizNoUnique(db); err != nil {
+		return err
+	}
+	// piles.status 历史上被运营侧写入过 'active'/'disabled' 等运营态取值，
+	// 与设备网关写入的 'online'/'offline' 混在同一列，导致两端前端互相覆盖。
+	// 现在把运营态拆到独立的 enabled 列，status 只保留设备连通状态。
+	if err := migratePileStatusSemantics(db); err != nil {
+		return err
+	}
+	// piles.secret 是历史遗留字段：云快充 V1.6 登录帧（0x01）不含设备密钥，
+	// 网关也不做 secret 比对，这个字段从来没有任何协议含义。直接删列。
+	if err := migrateDropPileSecret(db); err != nil {
+		return err
+	}
 	return nil
+}
+
+// migrateDropPileSecret 删除 piles.secret 列。
+//
+// 云快充 V1.6 的登录帧只有桩编号与 CRC，没有设备密钥概念；
+// 早期实现生成的 secret 既不参与鉴权、也不回传给桩端，
+// 只是一直躺在库里被接口回显，容易让人误以为桩端需要配置它。
+//
+// 该列是 NOT NULL 且无默认值，若只改代码不删列，旧库的 INSERT 会因缺列报错，
+// 因此必须真正 DROP COLUMN。SQLite 3.35+ 支持该语法。
+func migrateDropPileSecret(db *sql.DB) error {
+	exists, err := columnExists(db, "piles", "secret")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	if _, err = db.Exec(`ALTER TABLE piles DROP COLUMN secret`); err != nil {
+		return fmt.Errorf("drop piles.secret: %w", err)
+	}
+	return nil
+}
+
+// migratePileStatusSemantics 归一 piles.status 的历史脏数据。
+//
+// 旧库里 status 可能出现 'active'/'disabled'/'idle' 等运营侧写入的取值，
+// 这些都不是设备连通状态。迁移规则：
+//   - 'disabled' → 运营态停用（enabled=0），设备态回落为 pending（未接入）
+//   - 'active'    → 运营态启用（enabled=1），设备态回落为 pending
+//   - 其它非 pending/online/offline 的值 → 设备态回落为 pending
+//   - pending/online/offline → 保持不变（可能是网关真实写入的）
+//
+// 设备态回落为 pending 而非 offline，是因为这些桩很可能实际在线，
+// 下一次心跳（0x01/0x03）会立即把它纠正成 online。
+func migratePileStatusSemantics(db *sql.DB) error {
+	if _, err := db.Exec(`UPDATE piles SET enabled=0,status='pending' WHERE status='disabled'`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE piles SET enabled=1,status='pending' WHERE status='active'`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE piles SET status='pending'
+		WHERE status NOT IN ('pending','online','offline') AND status<>''`); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateLedgerBizNoUnique 把 wallet_ledgers 的 biz_no 唯一约束从全局改为租户内。
+// 做法：建新表 → 拷贝数据 → 换名。SQLite 的 ALTER TABLE 不支持改约束，只能重建。
+func migrateLedgerBizNoUnique(db *sql.DB) error {
+	// 检查现有索引：若是全局唯一（仅 biz_no 一列）则需要重建。
+	var idxSQL string
+	row := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='wallet_ledgers' AND sql IS NOT NULL`)
+	for {
+		var s string
+		if err := row.Scan(&s); err != nil {
+			break
+		}
+		idxSQL += s + "\n"
+	}
+	// 全局唯一索引的典型形态：UNIQUE ON wallet_ledgers(biz_no) 或 CREATE UNIQUE INDEX ... (biz_no)
+	globalUnique := strings.Contains(idxSQL, "wallet_ledgers(biz_no)") &&
+		!strings.Contains(idxSQL, "wallet_ledgers(tenant_id, biz_no)") &&
+		!strings.Contains(idxSQL, "wallet_ledgers(biz_no, tenant_id)")
+	if !globalUnique {
+		return nil
+	}
+	// 确认业务上不存在同租户内重复（理论上不会，重复会先触发全局唯一约束）
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	steps := []string{
+		`CREATE TABLE wallet_ledgers_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id INTEGER NOT NULL,
+  wallet_id INTEGER NOT NULL,
+  tenant_user_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL,
+  method TEXT NOT NULL DEFAULT '',
+  voucher_no TEXT NOT NULL DEFAULT '',
+  remark TEXT NOT NULL DEFAULT '',
+  operator_id INTEGER NOT NULL DEFAULT 0,
+  biz_no TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(tenant_id, biz_no)
+)`,
+		`INSERT INTO wallet_ledgers_new SELECT id,tenant_id,wallet_id,tenant_user_id,kind,amount_cents,
+  balance_after,method,voucher_no,remark,operator_id,biz_no,created_at FROM wallet_ledgers`,
+		`DROP TABLE wallet_ledgers`,
+		`ALTER TABLE wallet_ledgers_new RENAME TO wallet_ledgers`,
+		`CREATE INDEX IF NOT EXISTS idx_ledgers_wallet ON wallet_ledgers(wallet_id, id)`,
+	}
+	for _, s := range steps {
+		if _, err = tx.Exec(s); err != nil {
+			return fmt.Errorf("迁移 wallet_ledgers 唯一约束失败: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 func columnExists(db *sql.DB, table, col string) (bool, error) {
@@ -305,6 +437,12 @@ func columnExists(db *sql.DB, table, col string) (bool, error) {
 	return false, nil
 }
 
+// seedSuperAdmin 首次部署时创建平台超管。
+//
+// 原实现硬编码 admin/admin123，且系统内没有任何改密入口，
+// 导致该口令永久有效、任何能访问端口的人都能以超管身份登录。
+// 现在改为：口令来自环境变量 ADMIN_INITIAL_PASSWORD；
+// 未设置时生成一次性随机口令并打印到启动日志（只出现一次，需立即保存并修改）。
 func seedSuperAdmin(db *sql.DB) error {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='super'`).Scan(&n); err != nil {
@@ -313,13 +451,34 @@ func seedSuperAdmin(db *sql.DB) error {
 	if n > 0 {
 		return nil
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost)
+	pwd := strings.TrimSpace(os.Getenv("ADMIN_INITIAL_PASSWORD"))
+	generated := false
+	if pwd == "" {
+		buf := make([]byte, 12)
+		if _, err := rand.Read(buf); err != nil {
+			return err
+		}
+		pwd = hex.EncodeToString(buf)
+		generated = true
+	}
+	if len(pwd) < minPasswordLength {
+		return fmt.Errorf("ADMIN_INITIAL_PASSWORD 长度至少 %d 位", minPasswordLength)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
 	_, err = db.Exec(`INSERT INTO users(phone,email,password_hash,name,role,status,created_at) VALUES(?,?,?,?,?,?,?)`,
 		"admin", "", string(hash), "超级管理员", "super", "active", now())
-	return err
+	if err != nil {
+		return err
+	}
+	if generated {
+		appLog.Printf("首次部署：已创建超级管理员 admin，一次性初始口令：%s（仅显示这一次，请立即登录并修改）", pwd)
+	} else {
+		appLog.Printf("首次部署：已创建超级管理员 admin，初始口令来自 ADMIN_INITIAL_PASSWORD，请登录后立即修改")
+	}
+	return nil
 }
 
 func now() string {

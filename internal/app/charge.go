@@ -2,10 +2,17 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 )
+
+// settleOverdraftLimitCents 单笔结算允许的最大透支额度（分），即 200 元。
+// 充值/退款都要求余额非负，唯独结算可以把余额扣成深度负数 ——
+// 一旦被伪造的大电量利用，用户余额变负后连正常退款都会被拒，资金被套牢。
+// 这里给结算也设一个透支上限，超限则不写负余额，订单保持待结算等人工处理。
+const settleOverdraftLimitCents = 20000
 
 type chargeReq struct {
 	StationID int64 `json:"stationId"`
@@ -51,6 +58,10 @@ func (a *App) createReservation(w http.ResponseWriter, r *http.Request) {
 	g, err := a.getGun(req.GunID, s.TenantID)
 	if err != nil || g.StationID != st.ID {
 		writeErr(w, fail(404, "充电枪不存在"))
+		return
+	}
+	if !g.PileEnabled {
+		writeErr(w, fail(409, "该充电桩已停用，无法预约"))
 		return
 	}
 	a.mu.Lock()
@@ -184,9 +195,17 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(404, "充电枪不存在"))
 		return
 	}
+	if !g.PileEnabled {
+		writeErr(w, fail(409, "该充电桩已停用，无法启动充电"))
+		return
+	}
 	st, err := a.getStation(g.StationID, s.TenantID)
 	if err != nil {
 		writeErr(w, fail(404, "场站不存在"))
+		return
+	}
+	if st.Status != "active" {
+		writeErr(w, fail(409, "场站已停用，无法启动充电"))
 		return
 	}
 	a.mu.Lock()
@@ -249,6 +268,8 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
 	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE id=?`, g.ID)
 	_, _ = a.DB.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, now(), g.ID)
+	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_stopped", "充电已停止",
+		"订单 "+strconv.FormatInt(orderID, 10)+" 已停止充电，待结算。", g.ID)
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -355,6 +376,14 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, true)
 }
 
+// settleOrder 结算一笔订单：按分时快照计算电费与服务费，从钱包扣款并记账。
+//
+// 资金安全要点：
+//  1. 扣款后余额不得低于负上限（settleOverdraftLimitCents）。
+//     充值/退款路径都要求 after >= 0，唯独结算允许把余额扣成深度负数，
+//     一旦被伪造大电量利用，用户余额变负后连正常退款都会被拒，资金被套牢。
+//  2. 余额变更与流水写入必须在同一事务内，否则中途崩溃会出现「账实不符」。
+//  3. 幂等：同一订单只能产生一笔消费流水（biz_no 唯一）。
 func (a *App) settleOrder(orderID int64) error {
 	var tenantID, tuID, stationID, energyWh, gunID int64
 	var price, serviceFee int64
@@ -366,6 +395,12 @@ func (a *App) settleOrder(orderID int64) error {
 		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &loss, &mode)
 	if err != nil {
 		return err
+	}
+	// 已被他人结算过就直接返回，避免重复扣款。
+	var settledStatus string
+	_ = a.DB.QueryRow(`SELECT status FROM orders WHERE id=?`, orderID).Scan(&settledStatus)
+	if settledStatus == "settled" {
+		return nil
 	}
 
 	bd, err := calcCharge(a.DB, orderID, stationID, energyWh, mode, price, serviceFee, loss)
@@ -380,36 +415,56 @@ func (a *App) settleOrder(orderID int64) error {
 		return err
 	}
 	after := balance - amount
+	if after < -settleOverdraftLimitCents {
+		// 透支超限：不写负余额，订单保持待结算，等人工处理或余额充值后重试。
+		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d)",
+			orderID, -after, settleOverdraftLimitCents, balance, amount)
+		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, amount)
+	}
 	bizNo := "CS" + strconv.FormatInt(orderID, 10)
+
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var exists int64
-	if err = a.DB.QueryRow(`SELECT id FROM wallet_ledgers WHERE biz_no=?`, bizNo).Scan(&exists); err == nil {
-		_, _ = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
-			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID)
-		return nil
-	}
-	_, err = a.DB.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算(电费"+moneyText(bd.EnergyFeeCents)+" 服务费"+moneyText(bd.ServiceFeeCents)+")", 0, bizNo, now())
-	if err != nil {
-		return err
-	}
-	_, err = a.DB.Exec(`UPDATE wallets SET balance_cents=?,updated_at=? WHERE id=?`, after, now(), wid)
-	if err != nil {
-		return err
-	}
-	_, err = a.DB.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
-		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID)
-	if err == nil {
-		usage := "用电 " + strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64) + " 度"
-		if bd.LossEnergyWh > 0 {
-			usage += "（计费 " + strconv.FormatFloat(float64(bd.BilledEnergyWh)/1000, 'f', 2, 64) +
-				" 度，损耗 " + strconv.FormatFloat(bd.LossPercent, 'f', 1, 64) + "%）"
+	if err = tx.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&exists); err == nil {
+		// 流水已存在（此前已扣款），只补订单状态，保证幂等。
+		if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
+			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
+			return err
 		}
-		a.enqueueNotify(tenantID, a.userIDOfTenantUser(tuID), "settled", "充电已结算",
-			"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，"+usage+
-				"，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
-				"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
+		return tx.Commit()
 	}
-	return err
+	if _, err = tx.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算(电费"+moneyText(bd.EnergyFeeCents)+" 服务费"+moneyText(bd.ServiceFeeCents)+")", 0, bizNo, now()); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE wallets SET balance_cents=?,updated_at=? WHERE id=?`, after, now(), wid); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
+		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+
+	usage := "用电 " + strconv.FormatFloat(float64(energyWh)/1000, 'f', 2, 64) + " 度"
+	if bd.LossEnergyWh > 0 {
+		usage += "（计费 " + strconv.FormatFloat(float64(bd.BilledEnergyWh)/1000, 'f', 2, 64) +
+			" 度，损耗 " + strconv.FormatFloat(bd.LossPercent, 'f', 1, 64) + "%）"
+	}
+	a.enqueueNotify(tenantID, a.userIDOfTenantUser(tuID), "settled", "充电已结算",
+		"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，"+usage+
+			"，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
+			"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
+	a.logf("settle order=%d tenant=%d user=%d energyWh=%d amount=%d balance=%d->%d",
+		orderID, tenantID, tuID, energyWh, amount, balance, after)
+	return nil
 }
 
 func (a *App) RunScheduler(stop <-chan struct{}) {
@@ -429,6 +484,8 @@ func (a *App) schedulerTick() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	a.markOfflinePiles()
+
 	rows, err := a.DB.Query(`SELECT id,tenant_id,station_id,gun_id,tenant_user_id FROM reservations WHERE status='pending' AND start_at<=? LIMIT 50`, now())
 	if err != nil {
 		return
@@ -444,8 +501,30 @@ func (a *App) schedulerTick() {
 	rows.Close()
 	for _, d := range dues {
 		st, err := a.getStation(d.sid, d.tid)
-		if err != nil || a.gunBusy(d.gid, d.id) {
+		if err != nil {
 			a.closeReservation(d.id, "failed")
+			continue
+		}
+		// 场站已被停用：预约无法自动启动，取消并通知用户。
+		if st.Status != "active" {
+			a.closeReservation(d.id, "failed")
+			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+				"该场站已停用，预约已取消，请重新选择其他场站。", d.gid)
+			continue
+		}
+		if a.gunBusy(d.gid, d.id) {
+			// 到点枪被占用：按「当天过点自动顺延次日」约定重排，而非直接作废。
+			// 最多顺延 7 次，避免长期占用导致无限循环；超限才失败并通知。
+			var count int
+			_ = a.DB.QueryRow(`SELECT postpone_count FROM reservations WHERE id=?`, d.id).Scan(&count)
+			if count >= 7 {
+				a.closeReservation(d.id, "failed")
+				a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+					"预约枪位连续多日被占用，已自动取消，请重新预约。", d.gid)
+				continue
+			}
+			next := nextStartTime(st.DefaultStartTime)
+			_, _ = a.DB.Exec(`UPDATE reservations SET start_at=?,postpone_count=postpone_count+1 WHERE id=?`, next.Format(time.RFC3339), d.id)
 			continue
 		}
 		_, balance, err := a.walletID(d.tid, d.tu)
@@ -456,9 +535,17 @@ func (a *App) schedulerTick() {
 			continue
 		}
 		var gun gunInfo
-		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id FROM guns g
-			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID); err != nil {
+		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled FROM guns g
+			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID, &gun.PileEnabled); err != nil {
 			a.closeReservation(d.id, "failed")
+			continue
+		}
+		// 桩已被运营停用：预约无法自动启动，直接取消并告知用户，
+		// 否则停用后到点仍会自动开充，与运营意图相悖。
+		if !gun.PileEnabled {
+			a.closeReservation(d.id, "failed")
+			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+				"该充电桩已停用，预约已取消，请重新选择其他场站。", d.gid)
 			continue
 		}
 		orderID, err := a.insertOrder(d.tid, d.sid, d.gid, d.tu, d.id)

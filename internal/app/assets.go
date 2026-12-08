@@ -1,7 +1,6 @@
 package app
 
 import (
-	"database/sql"
 	"net/http"
 	"strconv"
 	"strings"
@@ -9,49 +8,49 @@ import (
 )
 
 type Station struct {
-	ID                   int64
-	TenantID             int64
-	Name                 string
-	Address              string
-	AreaCode             string
-	AreaName             string
-	DefaultStartTime     string
-	StartThresholdCents  int64
-	StopThresholdCents   int64
-	WarnThresholdCents   int64
-	SettlementTimeoutHrs int64
-	PriceCentsPerKWh     int64
+	ID                    int64
+	TenantID              int64
+	Name                  string
+	Address               string
+	AreaCode              string
+	AreaName              string
+	DefaultStartTime      string
+	StartThresholdCents   int64
+	StopThresholdCents    int64
+	WarnThresholdCents    int64
+	SettlementTimeoutHrs  int64
+	PriceCentsPerKWh      int64
 	ServiceFeeCentsPerKWh int64
-	LossPercent          float64
-	TariffMode           string
-	Status               string
+	LossPercent           float64
+	TariffMode            string
+	Status                string
 }
 
 type tariffPeriodReq struct {
-	Name                 string `json:"name"`
-	Start                string `json:"start"`
-	End                  string `json:"end"`
-	PriceCentsPerKWh     int64  `json:"priceCentsPerKwh"`
-	ServiceCentsPerKWh   int64  `json:"serviceCentsPerKwh"`
+	Name               string `json:"name"`
+	Start              string `json:"start"`
+	End                string `json:"end"`
+	PriceCentsPerKWh   int64  `json:"priceCentsPerKwh"`
+	ServiceCentsPerKWh int64  `json:"serviceCentsPerKwh"`
 }
 
 type stationReq struct {
-	TenantID             int64  `json:"tenantId"`
-	Name                 string `json:"name"`
-	Address              string `json:"address"`
-	AreaCode             string `json:"areaCode"`
-	AreaName             string `json:"areaName"`
-	DefaultStartTime     string `json:"defaultStartTime"`
-	StartThresholdCents  int64  `json:"startThresholdCents"`
-	StopThresholdCents   int64  `json:"stopThresholdCents"`
-	WarnThresholdCents   int64  `json:"warnThresholdCents"`
-	SettlementTimeoutHrs int64  `json:"settlementTimeoutHours"`
-	PriceCentsPerKWh      int64   `json:"priceCentsPerKwh"`
-	ServiceFeeCentsPerKWh int64   `json:"serviceFeeCentsPerKwh"`
-	LossPercent           float64 `json:"lossPercent"`
-	TariffMode            string  `json:"tariffMode"`
-	Periods              []tariffPeriodReq `json:"periods"`
-	Status               string `json:"status"`
+	TenantID              int64             `json:"tenantId"`
+	Name                  string            `json:"name"`
+	Address               string            `json:"address"`
+	AreaCode              string            `json:"areaCode"`
+	AreaName              string            `json:"areaName"`
+	DefaultStartTime      string            `json:"defaultStartTime"`
+	StartThresholdCents   int64             `json:"startThresholdCents"`
+	StopThresholdCents    int64             `json:"stopThresholdCents"`
+	WarnThresholdCents    int64             `json:"warnThresholdCents"`
+	SettlementTimeoutHrs  int64             `json:"settlementTimeoutHours"`
+	PriceCentsPerKWh      int64             `json:"priceCentsPerKwh"`
+	ServiceFeeCentsPerKWh int64             `json:"serviceFeeCentsPerKwh"`
+	LossPercent           float64           `json:"lossPercent"`
+	TariffMode            string            `json:"tariffMode"`
+	Periods               []tariffPeriodReq `json:"periods"`
+	Status                string            `json:"status"`
 }
 
 func normalizeStation(req *stationReq) {
@@ -74,11 +73,20 @@ func normalizeStation(req *stationReq) {
 	if req.PriceCentsPerKWh <= 0 {
 		req.PriceCentsPerKWh = 150
 	}
+	// 电价上限 1000 元/度（100000 分/度）。没有上限时，
+	// 电量 × 电价的乘积可能溢出 int64 变成负数，
+	// 结算时 balance - amount 反而增加余额，可被用来套现。
+	if req.PriceCentsPerKWh > maxPriceCentsPerKWh {
+		req.PriceCentsPerKWh = maxPriceCentsPerKWh
+	}
 	if req.TariffMode != "tou" {
 		req.TariffMode = "flat"
 	}
 	if req.ServiceFeeCentsPerKWh < 0 {
 		req.ServiceFeeCentsPerKWh = 0
+	}
+	if req.ServiceFeeCentsPerKWh > maxPriceCentsPerKWh {
+		req.ServiceFeeCentsPerKWh = maxPriceCentsPerKWh
 	}
 	if req.LossPercent < 0 {
 		req.LossPercent = 0
@@ -91,6 +99,12 @@ func normalizeStation(req *stationReq) {
 	}
 }
 
+// maxPriceCentsPerKWh 电价/服务费上限（分/度），即 1000 元/度。
+const maxPriceCentsPerKWh = 100000
+
+// maxWalletAmountCents 单次充值/退款金额上限（分），即 100 万元。
+const maxWalletAmountCents = 100_000_000
+
 // validatePeriods 校验分时段配置：时段合法且必须覆盖全天 24 分钟（无缝隙、无重叠）。
 func validatePeriods(periods []tariffPeriodReq) error {
 	if len(periods) == 0 {
@@ -98,7 +112,24 @@ func validatePeriods(periods []tariffPeriodReq) error {
 	}
 	// 用 1440 个布尔位标记覆盖情况。
 	covered := make([]bool, 1440)
+	// 同名时段的价格必须一致：协议 0x0A 只有尖/峰/平/谷四档费率槽，
+	// 同名的两段若电价/服务费不同，桩屏只能显示其中一档，
+	// 与平台按时间匹配算出的账单必然对不上（钱款争议）。
+	seenPrice := make(map[string]tariffPeriodReq)
 	for _, p := range periods {
+		// 云快充 V1.6 的 48 段费率只支持尖/峰/平/谷四类，自定义名称无法下发给桩，
+		// 会导致桩屏幕费率与平台账单不一致，故在入口处限制为四个标准名称。
+		name := strings.TrimSpace(p.Name)
+		if name != "尖" && name != "峰" && name != "平" && name != "谷" {
+			return fail(400, "时段名称必须为 尖 / 峰 / 平 / 谷 之一")
+		}
+		if prev, ok := seenPrice[name]; ok {
+			if prev.PriceCentsPerKWh != p.PriceCentsPerKWh || prev.ServiceCentsPerKWh != p.ServiceCentsPerKWh {
+				return fail(400, "时段「"+name+"」出现多次但电价/服务费不同：协议每档费率只能下发一个价格，请统一为同一价格")
+			}
+		} else {
+			seenPrice[name] = p
+		}
 		start, end := parseHHMM(p.Start), endBound(p.End)
 		if start < 0 || parseHHMM(p.End) < 0 {
 			return fail(400, "时段时间格式必须为 HH:MM（结束可为 24:00）")
@@ -109,8 +140,14 @@ func validatePeriods(periods []tariffPeriodReq) error {
 		if p.PriceCentsPerKWh <= 0 {
 			return fail(400, "时段电价必须大于 0")
 		}
+		if p.PriceCentsPerKWh > maxPriceCentsPerKWh {
+			return fail(400, "时段电价超出上限")
+		}
 		if p.ServiceCentsPerKWh < 0 {
 			return fail(400, "服务费不能为负数")
+		}
+		if p.ServiceCentsPerKWh > maxPriceCentsPerKWh {
+			return fail(400, "时段服务费超出上限")
 		}
 		// 逐分钟标记（跨天时 end 加 1440）。
 		e := end
@@ -360,6 +397,16 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 非超管的 UPDATE 带 tenant_id 条件，但 SQLite 更新 0 行不报错；
+	// 必须显式检查影响行数，否则可用他人站 id 走到下面的 DELETE/INSERT 越权改写资费。
+	if current(r).Role != "super" {
+		var owner int64
+		if err = tx.QueryRow(`SELECT tenant_id FROM stations WHERE id=?`, id).Scan(&owner); err != nil || owner != current(r).TenantID {
+			_ = tx.Rollback()
+			writeErr(w, fail(404, "场站不存在"))
+			return
+		}
+	}
 	_, err = tx.Exec(`DELETE FROM station_tariffs WHERE station_id=?`, id)
 	if err == nil && req.TariffMode == "tou" {
 		for _, p := range req.Periods {
@@ -392,7 +439,7 @@ type pileReq struct {
 func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	keyword := r.URL.Query().Get("keyword")
-	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.notify_enabled,p.last_seen_at,COALESCE(s.name,''),
+	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.enabled,p.notify_enabled,p.last_seen_at,COALESCE(s.name,''),
 		COALESCE(t.name,''),p.tenant_id,
 		(SELECT COUNT(*) FROM guns g WHERE g.pile_id=p.id) FROM piles p
 		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id WHERE 1=1`
@@ -417,13 +464,13 @@ func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 		var id, stationID, tenantID int64
 		var deviceNo, status, lastSeen, stationName, tenantName string
 		var gunCount int
-		var notifyEnabled int
-		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &notifyEnabled, &lastSeen, &stationName, &tenantName, &tenantID, &gunCount); err != nil {
+		var notifyEnabled, enabled int
+		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &enabled, &notifyEnabled, &lastSeen, &stationName, &tenantName, &tenantID, &gunCount); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "stationId": stationID, "deviceNo": deviceNo, "status": status,
-			"notifyEnabled": notifyEnabled == 1, "lastSeenAt": lastSeen, "stationName": stationName,
+			"enabled": enabled == 1, "notifyEnabled": notifyEnabled == 1, "lastSeenAt": lastSeen, "stationName": stationName,
 			"tenantName": tenantName, "tenantId": tenantID, "gunCount": gunCount})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -471,7 +518,6 @@ func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.DeviceNo = makePileNo(st.AreaCode, seq)
-	secret := randomHex(16)
 	tx, err := a.DB.Begin()
 	if err != nil {
 		writeErr(w, err)
@@ -481,8 +527,8 @@ func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
 	if req.NotifyEnabled != nil && !*req.NotifyEnabled {
 		notifyFlag = 0
 	}
-	res, err := tx.Exec(`INSERT INTO piles(tenant_id,station_id,device_no,secret,status,notify_enabled,created_at) VALUES(?,?,?,?,?,?,?)`,
-		tenantID, req.StationID, req.DeviceNo, secret, "pending", notifyFlag, now())
+	res, err := tx.Exec(`INSERT INTO piles(tenant_id,station_id,device_no,status,notify_enabled,created_at) VALUES(?,?,?,?,?,?)`,
+		tenantID, req.StationID, req.DeviceNo, "pending", notifyFlag, now())
 	if err != nil {
 		tx.Rollback()
 		writeErr(w, err)
@@ -507,8 +553,16 @@ func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": pileID, "deviceNo": req.DeviceNo, "secret": secret,
+	writeJSON(w, http.StatusOK, map[string]any{"id": pileID, "deviceNo": req.DeviceNo,
 		"gunCount": req.GunCount, "gunCodes": gunCodes, "qrTokens": qrTokens})
+}
+
+// pileDeviceStatuses 是 piles.status 的合法取值（设备连通状态）。
+// 只有 pending / online / offline 三个值，且只允许由设备网关与离线巡检写入。
+var pileDeviceStatuses = map[string]bool{
+	"pending": true,
+	"online":  true,
+	"offline": true,
 }
 
 func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
@@ -518,6 +572,11 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		// Enabled 是运营启用开关（true=启用，false=停用）。
+		// 与设备在线状态解耦：停用只影响是否接受新的充电启动，不影响设备上报心跳。
+		Enabled *bool `json:"enabled"`
+		// Status 是设备连通状态，运营侧不可直接写入。
+		// 这里仅接受历史客户端可能传来的运营态取值并做映射，避免旧前端调用直接 400。
 		Status        string `json:"status"`
 		NotifyEnabled *bool  `json:"notifyEnabled"`
 	}
@@ -525,20 +584,49 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if req.Status == "" {
-		req.Status = "active"
-	}
 	s := current(r)
-	var notifyArg any
-	sqlTail := ` SET status=?`
-	args := []any{req.Status}
+
+	// 兼容旧前端：它们把 status 当运营态用（active/disabled），
+	// 这里翻译成 enabled，不再写入设备连通状态。
+	if req.Enabled == nil && req.Status != "" {
+		switch {
+		case req.Status == "active":
+			req.Enabled = boolPtr(true)
+		case req.Status == "disabled":
+			req.Enabled = boolPtr(false)
+		case pileDeviceStatuses[req.Status]:
+			// 设备态：运营无权直接设置，交由心跳维护。这里直接忽略。
+			req.Enabled = nil
+		default:
+			writeErr(w, fail(400, "非法的桩状态取值："+req.Status))
+			return
+		}
+	}
+	if req.Enabled == nil && req.NotifyEnabled == nil {
+		writeErr(w, fail(400, "没有需要更新的字段"))
+		return
+	}
+
+	sqlTail := ``
+	args := []any{}
+	if req.Enabled != nil {
+		sqlTail += ` SET enabled=?`
+		flag := 0
+		if *req.Enabled {
+			flag = 1
+		}
+		args = append(args, flag)
+	}
 	if req.NotifyEnabled != nil {
+		notifyArg := 0
 		if *req.NotifyEnabled {
 			notifyArg = 1
-		} else {
-			notifyArg = 0
 		}
-		sqlTail += `,notify_enabled=?`
+		if sqlTail == "" {
+			sqlTail = ` SET notify_enabled=?`
+		} else {
+			sqlTail += `,notify_enabled=?`
+		}
 		args = append(args, notifyArg)
 	}
 	query := `UPDATE piles` + sqlTail + ` WHERE id=?`
@@ -551,38 +639,20 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	if req.Enabled != nil {
+		a.logf("pile %d enabled=%v by tenant=%d role=%s", id, *req.Enabled, s.TenantID, s.Role)
+	}
 	writeJSON(w, http.StatusOK, true)
 }
 
-func (a *App) regenerateSecret(w http.ResponseWriter, r *http.Request) {
-	id, err := pathID(r, "id")
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	secret := randomHex(16)
-	var res sql.Result
-	if current(r).Role == "super" {
-		res, err = a.DB.Exec(`UPDATE piles SET secret=? WHERE id=?`, secret, id)
-	} else {
-		res, err = a.DB.Exec(`UPDATE piles SET secret=? WHERE id=? AND tenant_id=?`, secret, id, current(r).TenantID)
-	}
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		writeErr(w, fail(404, "桩不存在"))
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"secret": secret})
-}
+func boolPtr(b bool) *bool { return &b }
 
 func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	stationID, _ := strconv.ParseInt(r.URL.Query().Get("stationId"), 10, 64)
-	query := `SELECT g.id,g.pile_id,g.gun_no,g.gun_code,g.qr_token,g.status,p.device_no,COALESCE(st.name,''),p.station_id
+	// 不返回 qr_token：二维码令牌仅运营端按需下载（/api/guns/{id}/qrcode），
+	// 普通用户拿到 token 可自行构造扫码链接，放宽了访问边界。
+	query := `SELECT g.id,g.pile_id,g.gun_no,g.gun_code,g.status,p.device_no,COALESCE(st.name,''),p.station_id,p.enabled
 		FROM guns g JOIN piles p ON p.id=g.pile_id LEFT JOIN stations st ON st.id=p.station_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -603,14 +673,15 @@ func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, pileID, station int64
-		var status, deviceNo, stationName, gunCode, qrToken string
-		var gunNo int
-		if err = rows.Scan(&id, &pileID, &gunNo, &gunCode, &qrToken, &status, &deviceNo, &stationName, &station); err != nil {
+		var status, deviceNo, stationName, gunCode string
+		var gunNo, enabled int
+		if err = rows.Scan(&id, &pileID, &gunNo, &gunCode, &status, &deviceNo, &stationName, &station, &enabled); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "pileId": pileID, "gunNo": gunNo, "gunCode": gunCode,
-			"qrToken": qrToken, "status": status, "deviceNo": deviceNo, "stationName": stationName, "stationId": station})
+			"status": status, "deviceNo": deviceNo, "stationName": stationName, "stationId": station,
+			"pileEnabled": enabled == 1})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -623,13 +694,15 @@ type gunInfo struct {
 	Status    string
 	DeviceNo  string
 	StationID int64
+	// PileEnabled 是所属桩的运营启用状态：false 表示该桩已停用，不能再启动新的充电。
+	PileEnabled bool
 }
 
 func (a *App) getGun(id, tenantID int64) (gunInfo, error) {
 	var g gunInfo
-	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id FROM guns g
+	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled FROM guns g
 		JOIN piles p ON p.id=g.pile_id WHERE g.id=? AND g.tenant_id=?`, id, tenantID).
-		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID)
+		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled)
 	return g, err
 }
 

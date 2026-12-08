@@ -12,31 +12,31 @@ import (
 
 // TariffPeriod 一个计费时段（电价与服务费单位均为 分/度）。
 type TariffPeriod struct {
-	ID                   int64
-	Name                 string
-	Start                string
-	End                  string
-	PriceCentsPerKWh     int64
-	ServiceCentsPerKWh   int64
+	ID                 int64
+	Name               string
+	Start              string
+	End                string
+	PriceCentsPerKWh   int64
+	ServiceCentsPerKWh int64
 }
 
 // ChargeBreakdown 结算明细。
 type ChargeBreakdown struct {
-	EnergyFeeCents  int64             `json:"energyFeeCents"`
-	ServiceFeeCents int64             `json:"serviceFeeCents"`
-	Mode            string            `json:"mode"`
-	Segments        []ChargeSegment   `json:"segments,omitempty"`
-	MeteredEnergyWh int64             `json:"meteredEnergyWh"`
-	BilledEnergyWh  int64             `json:"billedEnergyWh"`
-	LossPercent     float64           `json:"lossPercent"`
-	LossEnergyWh    int64             `json:"lossEnergyWh"`
+	EnergyFeeCents  int64           `json:"energyFeeCents"`
+	ServiceFeeCents int64           `json:"serviceFeeCents"`
+	Mode            string          `json:"mode"`
+	Segments        []ChargeSegment `json:"segments,omitempty"`
+	MeteredEnergyWh int64           `json:"meteredEnergyWh"`
+	BilledEnergyWh  int64           `json:"billedEnergyWh"`
+	LossPercent     float64         `json:"lossPercent"`
+	LossEnergyWh    int64           `json:"lossEnergyWh"`
 }
 
 // ChargeSegment 单个计费段的明细。
 type ChargeSegment struct {
-	Period    string `json:"period"`
-	From      string `json:"from"`
-	To        string `json:"to"`
+	Period         string `json:"period"`
+	From           string `json:"from"`
+	To             string `json:"to"`
 	EnergyWh       int64  `json:"energyWh"`
 	BilledEnergyWh int64  `json:"billedEnergyWh"`
 	EnergyFee      int64  `json:"energyFeeCents"`
@@ -104,7 +104,7 @@ func periodAt(at time.Time, periods []TariffPeriod) *TariffPeriod {
 
 // Snapshot 一条电量快照。
 type Snapshot struct {
-	At          time.Time
+	At           time.Time
 	CumulativeWh int64
 }
 
@@ -216,9 +216,9 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 		bd.EnergyFeeCents += ef
 		bd.ServiceFeeCents += sf
 		bd.Segments = append(bd.Segments, ChargeSegment{
-			Period: name,
-			From:   snaps[i-1].At.Format("01-02 15:04"),
-			To:     snaps[i].At.Format("01-02 15:04"),
+			Period:   name,
+			From:     snaps[i-1].At.Format("01-02 15:04"),
+			To:       snaps[i].At.Format("01-02 15:04"),
 			EnergyWh: delta, BilledEnergyWh: billedDelta, EnergyFee: ef, ServiceFee: sf,
 		})
 	}
