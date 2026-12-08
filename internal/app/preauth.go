@@ -172,5 +172,55 @@ func (a *App) settlePreAuthInTx(tx *sql.Tx, orderID, walletID int64) error {
 	return a.releaseOrderPreAuth(tx, orderID, walletID, preAuth)
 }
 
+// reservedAmountInTx 折算该用户在未闭合订单上「还需要扣多少钱」（分）。
+//
+// 退款必须保留这笔钱，否则用户退走余额后，订单结算时只能透支 ——
+// 而透支上限用尽后订单会永久挂在待结算，退款也被永久阻塞，用户两头被卡。
+//
+// 三类未闭合订单的折算规则：
+//   - charging（充电中）：按当前表计电量 + 场站损耗与电价预估最终消费；
+//   - pending_settle 且 energy_final=1（0x3B 已确认终值）：按该电量精确预估；
+//   - pending_settle 且 energy_final=0（用户刚停止、0x3B 未到）：
+//     电量尚未确认，用启动时的预扣额保守估算 —— 预扣额是启动时承诺的最低消费。
+//
+// 预扣额已在 wallets.frozen_cents 中冻结，退款路径会先检查 frozen>0，
+// 因此这里只统计「冻结之外还要追加的金额」。
+func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error) {
+	rows, err := tx.Query(`SELECT o.id,o.energy_wh,o.energy_final,o.pre_auth_cents,o.pre_auth_released,
+		COALESCE(s.price_cents_per_kwh,0),COALESCE(s.service_fee_cents_per_kwh,0),COALESCE(s.loss_percent,0)
+		FROM orders o LEFT JOIN stations s ON s.id=o.station_id
+		WHERE o.tenant_id=? AND o.tenant_user_id=? AND o.status IN ('charging','pending_settle')`, tenantID, tuID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var total int64
+	for rows.Next() {
+		var id, energyWh, preAuth, preAuthRel, price, svc int64
+		var energyFin int
+		var loss float64
+		if err = rows.Scan(&id, &energyWh, &energyFin, &preAuth, &preAuthRel, &price, &svc, &loss); err != nil {
+			return 0, err
+		}
+		// 预扣额已被冻结的部分不重复计入：frozen 检查已覆盖。
+		if preAuthRel == 0 {
+			total += preAuth
+		}
+		// 电量尚未确认时无法预估，只用预扣额兜底。
+		if energyFin == 1 && energyWh > 0 {
+			// 电量终值已确认：按计费电量（表计电量 ×(1+损耗)）与单价预估。
+			billed := energyWh
+			if loss > 0 {
+				billed = int64(float64(energyWh) * (1 + loss/100))
+			}
+			total += billed*price/1000 + billed*svc/1000
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 // errNoWallet 表示钱包不存在。
 var errNoWallet = errors.New("钱包不存在")

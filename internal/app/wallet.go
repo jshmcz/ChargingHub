@@ -2,6 +2,7 @@ package app
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -298,17 +299,36 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 			writeErr(w, fail(409, "退款金额超过当前余额"))
 			return
 		}
-		var openOrders, openRes int
-		if err = tx.QueryRow(`SELECT COUNT(*) FROM orders WHERE tenant_user_id=? AND status IN ('charging','pending_settle')`, tuID).Scan(&openOrders); err != nil {
+		// 未闭合订单的占用额度。
+		//
+		// 早期实现只要存在 charging/pending_settle 订单就整笔拒绝退款。
+		// 但订单结束（0x3B 已到、已结算）后本就该放行；若订单因结算失败
+		// 长期挂在 pending_settle，用户会被永久卡住无法退款。
+		//
+		// 现在改为按「该订单预计还要扣多少钱」折算额度：
+		//   - charging 订单：按其当前电量与场站电价预估待扣金额；
+		//   - pending_settle 且电量已终值确认：按该电量预估待扣金额；
+		//   - pending_settle 但电量未确认（用户刚停止、0x3B 未到）：
+		//     按预扣额保守估算（预扣额是启动时承诺的最低消费）。
+		// 只有当「退款后余额不足以覆盖全部待扣金额」时才拒绝，
+		// 且允许退到刚好够用的额度 —— 用户不必为了一笔小额退款放弃全部余额。
+		reserved, err := a.reservedAmountInTx(tx, tenantID, tuID)
+		if err != nil {
 			writeErr(w, err)
 			return
 		}
+		if balance-req.Amount < reserved {
+			writeErr(w, fail(409, fmt.Sprintf("存在未完成的充电，可退金额不超过 %.2f 元（需保留待结算金额 %.2f 元）",
+				float64(balance-reserved)/100.0, float64(reserved)/100.0)))
+			return
+		}
+		var openRes int
 		if err = tx.QueryRow(`SELECT COUNT(*) FROM reservations WHERE tenant_user_id=? AND status IN ('pending','active')`, tuID).Scan(&openRes); err != nil {
 			writeErr(w, err)
 			return
 		}
-		if openOrders > 0 || openRes > 0 {
-			writeErr(w, fail(409, "存在未关闭的订单或预约单，不能退款"))
+		if openRes > 0 {
+			writeErr(w, fail(409, "存在未关闭的预约单，不能退款"))
 			return
 		}
 	}

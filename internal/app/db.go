@@ -178,6 +178,17 @@ CREATE TABLE IF NOT EXISTS orders (
   pre_auth_cents INTEGER NOT NULL DEFAULT 0,
   -- pre_auth_released：预扣是否已冲销（结算或作废时置 1），保证不会重复解冻。
   pre_auth_released INTEGER NOT NULL DEFAULT 0,
+  -- energy_final：电是否已由桩端确认为终值（0x3B 交易记录到达时置 1）。
+  -- 0 = 尚未收到桩端终值（用户手动停止后等 0x3B 补报、或桩端失联）；
+  -- 1 = 0x3B 已到达，energy_wh 是桩端权威终值，可以立即结算。
+  -- 结算调度据此区分「已确认终值」与「等待确认」，避免用未确认的遥测值结算。
+  energy_final INTEGER NOT NULL DEFAULT 0,
+  -- settle_retry_at：结算失败后的下次重试时间。
+  -- 结算失败（如透支超限）时订单留在待结算，调度器每轮都会重试；
+  -- 没有退避就会每 10 秒刷一次错误日志。这里记录下次可重试的时间。
+  settle_retry_at TEXT NOT NULL DEFAULT '',
+  -- settle_attempts：结算失败次数，用于指数退避计算下次重试间隔。
+  settle_attempts INTEGER NOT NULL DEFAULT 0,
   last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
@@ -324,6 +335,11 @@ func migrateColumns(db *sql.DB) error {
 		{"stations", "max_overdraft_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "pre_auth_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "pre_auth_released", "INTEGER NOT NULL DEFAULT 0"},
+		// 电量终值标记：0x3B 到达后置 1，结算调度据此立即结算。
+		{"orders", "energy_final", "INTEGER NOT NULL DEFAULT 0"},
+		// 结算失败重试退避
+		{"orders", "settle_retry_at", "TEXT NOT NULL DEFAULT ''"},
+		{"orders", "settle_attempts", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)

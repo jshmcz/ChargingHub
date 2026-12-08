@@ -46,6 +46,11 @@ func (a *App) createReservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := current(r)
+	// 租户停用后不得开充：运营的停服动作必须真的生效。
+	if err := a.tenantActive(s.TenantID); err != nil {
+		writeErr(w, err)
+		return
+	}
 	tuID, err := a.targetTenantUser(r, req.UserID)
 	if err != nil {
 		writeErr(w, err)
@@ -156,9 +161,17 @@ func (a *App) cancelReservation(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	var tuID, uid, gunID int64
 	var stName, startAt string
-	err = a.DB.QueryRow(`SELECT rs.tenant_user_id,st.name,u.id,rs.start_at,rs.gun_id FROM reservations rs
+	// 超管可见全部租户；其余角色锁定本租户。
+	// 早期一律按 tenant_id = s.TenantID 过滤，超管 TenantID 恒为 0 → 永远 404。
+	resQuery := `SELECT rs.tenant_user_id,st.name,u.id,rs.start_at,rs.gun_id FROM reservations rs
 		JOIN stations st ON st.id=rs.station_id JOIN tenant_users tu ON tu.id=rs.tenant_user_id JOIN users u ON u.id=tu.user_id
-		WHERE rs.id=? AND rs.tenant_id=?`, id, s.TenantID).Scan(&tuID, &stName, &uid, &startAt, &gunID)
+		WHERE rs.id=?`
+	resArgs := []any{id}
+	if s.Role != "super" {
+		resQuery += ` AND rs.tenant_id=?`
+		resArgs = append(resArgs, s.TenantID)
+	}
+	err = a.DB.QueryRow(resQuery, resArgs...).Scan(&tuID, &stName, &uid, &startAt, &gunID)
 	if err != nil {
 		writeErr(w, fail(404, "预约不存在"))
 		return
@@ -189,6 +202,11 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := current(r)
+	// 租户停用后不得开充。
+	if err := a.tenantActive(s.TenantID); err != nil {
+		writeErr(w, err)
+		return
+	}
 	tuID, err := a.targetTenantUser(r, req.UserID)
 	if err != nil {
 		writeErr(w, err)
@@ -261,15 +279,19 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := current(r)
-	g, err := a.getGun(req.GunID, s.TenantID)
+	// 超管可见全部租户的枪；其余角色锁定本租户。
+	// 早期一律按 tenant_id = s.TenantID 过滤，超管 TenantID 恒为 0 → 永远 404，
+	// 而超管正是现场需要强制停止充电的兜底角色。
+	g, err := a.getGunForScope(req.GunID, s)
 	if err != nil {
 		writeErr(w, fail(404, "充电枪不存在"))
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var orderID, tuID int64
-	err = a.DB.QueryRow(`SELECT id,tenant_user_id FROM orders WHERE gun_id=? AND status='charging' ORDER BY id DESC LIMIT 1`, g.ID).Scan(&orderID, &tuID)
+	var orderID, tuID, orderTenant int64
+	err = a.DB.QueryRow(`SELECT id,tenant_user_id,tenant_id FROM orders WHERE gun_id=? AND status='charging' ORDER BY id DESC LIMIT 1`, g.ID).
+		Scan(&orderID, &tuID, &orderTenant)
 	if err != nil {
 		writeErr(w, fail(404, "没有正在充电的订单"))
 		return
@@ -283,7 +305,8 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
 	a.releaseGun(g.ID)
-	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_stopped", "充电已停止",
+	// 通知发给订单所属租户（超管代为停止时 s.TenantID 恒为 0，发给租户 0 等于没发）。
+	a.enqueueNotify(orderTenant, a.userIDOfTenantUser(tuID), "charge_stopped", "充电已停止",
 		"订单 "+strconv.FormatInt(orderID, 10)+" 已停止充电，待结算。", g.ID)
 	writeJSON(w, http.StatusOK, true)
 }
@@ -318,7 +341,7 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,o.energy_fee_cents,o.service_fee_cents,o.tariff_detail,
-		COALESCE(o.trade_no,''),st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,'')
+		COALESCE(o.trade_no,''),st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,''),o.gun_id,o.station_id
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
 	args := []any{}
@@ -346,12 +369,12 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, userID int64
+		var id, userID, gunID, stationID int64
 		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode, tradeNo string
 		var energyWh, amount, energyFee, serviceFee int64
 		var tariffDetail string
 		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &energyFee, &serviceFee, &tariffDetail,
-			&tradeNo, &stationName, &phone, &name, &userID, &gunCode); err != nil {
+			&tradeNo, &stationName, &phone, &name, &userID, &gunCode, &gunID, &stationID); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -376,7 +399,11 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh,
 			"meteredEnergyWh": meteredWh, "billedEnergyWh": billedWh, "lossPercent": lossPct,
 			"amountCents": amount, "energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
-			"tradeNo": tradeNo, "stationName": stationName, "phone": phone, "name": name, "userId": userID, "gunCode": gunCode})
+			"tradeNo": tradeNo, "stationName": stationName, "phone": phone, "name": name, "userId": userID,
+			// gunId / stationId 是 H5「停止充电」按钮的匹配依据：
+			// ChargeView.vue 用 charging.find(item => item.gunId === selectedGunId)
+			// 定位当前订单，取不到 gunId 就永远找不到订单，按钮恒为禁用。
+			"gunId": gunID, "stationId": stationID, "gunCode": gunCode})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -388,8 +415,19 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := current(r)
+	// 租户作用域：普通角色锁定本租户；超管可见全部租户。
+	//
+	// 早期实现一律按 tenant_id = s.TenantID 过滤，而超管的 TenantID 恒为 0，
+	// 于是超管点「手动结算」永远查不到订单（恒 404）——
+	// 而超管恰恰是现场结算异常时最需要手动兜底的人。
+	query := `SELECT status FROM orders WHERE id=?`
+	args := []any{id}
+	if s.Role != "super" {
+		query += ` AND tenant_id=?`
+		args = append(args, s.TenantID)
+	}
 	var status string
-	if err = a.DB.QueryRow(`SELECT status FROM orders WHERE id=? AND tenant_id=?`, id, s.TenantID).Scan(&status); err != nil {
+	if err = a.DB.QueryRow(query, args...).Scan(&status); err != nil {
 		writeErr(w, fail(404, "订单不存在"))
 		return
 	}
@@ -452,7 +490,11 @@ func (a *App) settleOrder(orderID int64) error {
 	limit := wb.overdraftLimit(stationOverdraft)
 	after := balance - amount
 	if after < -limit {
-		// 透支超限：不写负余额，订单保持待结算，等人工处理或余额充值后重试。
+		// 透支超限：不写负余额，订单保持待结算等人工处理或余额充值后重试。
+		//
+		// 这里记录下次可重试时间：调度器每 10 秒跑一轮，若不设退避，
+		// 这笔订单会每 10 秒刷一次错误日志，淹没真正的告警。
+		a.markSettleRetry(orderID)
 		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d)",
 			orderID, -after, limit, balance, amount)
 		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, amount)
@@ -685,33 +727,100 @@ func (a *App) schedulerTick() {
 		}
 	}
 
-	rows, err = a.DB.Query(`SELECT o.id,s.settlement_timeout_hours,o.end_at FROM orders o JOIN stations s ON s.id=o.station_id
-		WHERE o.status='pending_settle' AND o.end_at<>''`)
+	rows, err = a.DB.Query(`SELECT o.id,o.end_at,o.energy_final,o.settle_retry_at FROM orders o
+		WHERE o.status='pending_settle'`)
 	if err != nil {
 		return
 	}
 	type pending struct {
-		id    int64
-		hours int64
-		endAt string
+		id        int64
+		endAt     string
+		energyFin int
+		retryAt   string
 	}
 	var pendings []pending
 	for rows.Next() {
 		var p pending
-		if rows.Scan(&p.id, &p.hours, &p.endAt) == nil {
+		if rows.Scan(&p.id, &p.endAt, &p.energyFin, &p.retryAt) == nil {
 			pendings = append(pendings, p)
 		}
 	}
 	rows.Close()
 	for _, p := range pendings {
+		// 退避：结算失败（如透支超限）的订单按 settle_retry_at 等待下次重试，
+		// 否则调度器每 10 秒都会失败一次并刷屏。
+		if p.retryAt != "" {
+			if t, err := time.Parse(time.RFC3339, p.retryAt); err == nil && time.Now().Before(t) {
+				continue
+			}
+		}
+		// 结算时机分三种：
+		//
+		// 1) energy_final=1：0x3B 交易记录已到达，energy_wh 是桩端权威终值。
+		//    立即结算 —— 用户刚充完电，钱该立刻扣、预扣该立刻冲销。
+		//
+		//    早期实现不在这里结算，而是干等 settlement_timeout_hours（默认 24 小时），
+		//    后果是：用户刚充完电钱不扣、预扣冻结额一直占着可用余额、
+		//    而「存在未闭合订单」又挡住退款 —— 用户被整整卡住一天。
+		//
+		// 2) energy_final=0 且 end_at 为空：订单以异常路径转入待结算、
+		//    没写结束时间。若继续等超时，这笔订单永远不会被结算、
+		//    预扣的冻结额永远占着用户的可用余额。视为刚刚结束，立即结算。
+		//
+		// 3) energy_final=0 且 end_at 非空：用户手动停止，桩端的 0x3B 还没到，
+		//    此时 energy_wh 只是最后一次遥测读数，桩端可能还在继续计量。
+		//    这里给它一个「等待桩端终值」的窗口（chargeSettleWaitMinutes），
+		//    窗口内等 0x3B；超时仍未到达则按最后一次遥测读数结算 ——
+		//    宁可少收一点，也不能让订单永远挂着。
+		if p.energyFin == 1 {
+			_ = a.settleOrder(p.id)
+			continue
+		}
+		if p.endAt == "" {
+			_ = a.settleOrder(p.id)
+			continue
+		}
 		end, err := time.Parse(time.RFC3339, p.endAt)
 		if err != nil {
 			continue
 		}
-		if time.Since(end) >= time.Duration(p.hours)*time.Hour {
+		wait := a.settleWaitMinutes()
+		if time.Since(end) >= time.Duration(wait)*time.Minute {
 			_ = a.settleOrder(p.id)
 		}
 	}
+}
+
+// markSettleRetry 记录订单的下次结算重试时间，实现指数退避。
+//
+// 结算失败（如透支超限）时订单留在待结算，调度器每 10 秒跑一轮。
+// 没有退避就会每 10 秒刷一次同样的错误日志，把真正的告警淹没。
+//
+// 退避时长按失败次数指数增长：2 → 4 → 8 → 16 → 32 分钟，封顶 30 分钟。
+// 失败次数记在订单的 settle_attempts 字段上（每次失败自增 1）。
+func (a *App) markSettleRetry(orderID int64) {
+	var attempts int
+	_ = a.DB.QueryRow(`SELECT settle_attempts FROM orders WHERE id=?`, orderID).Scan(&attempts)
+	attempts++
+	shift := attempts
+	if shift > 5 {
+		shift = 5
+	}
+	delay := time.Duration(1<<shift) * time.Minute // 2,4,8,16,32 分钟
+	if delay > 30*time.Minute {
+		delay = 30 * time.Minute
+	}
+	_, _ = a.DB.Exec(`UPDATE orders SET settle_attempts=?,settle_retry_at=? WHERE id=?`,
+		attempts, time.Now().Add(delay).Format(time.RFC3339), orderID)
+}
+
+// settleWaitMinutes 返回「等待桩端终值」的窗口（分钟）。
+// 窗口内订单保持待结算，等 0x3B 补报权威电量；超时则按最后一次遥测读数结算。
+func (a *App) settleWaitMinutes() int {
+	if a.Cfg.ChargeStaleMinutes > 0 {
+		return a.Cfg.ChargeStaleMinutes
+	}
+	return staleChargingFallbackMinutes
 }
 
 func (a *App) closeReservation(id int64, status string) {

@@ -566,7 +566,15 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.Exec(`UPDATE orders SET energy_wh=?,end_at=?,status='pending_settle' WHERE id=?`, energyWh, at, order.ID); err != nil {
+	// energy_final=1：本次上报的电量是桩端确认的终值，结算调度可据此立即结算。
+	//
+	// 早期实现只把订单转成 pending_settle，等 settlement_timeout_hours（默认 24 小时）
+	// 才由调度器结算。后果是用户刚充完电，钱一直不扣、预扣冻结额一直占着，
+	// 而「存在未闭合订单」又会挡住退款 —— 用户被卡住一整天。
+	//
+	// 这里把「桩端已确认终值」这一事实显式落库：只有拿到权威终值才立即结算，
+	// 避免用未确认的遥测读数结算（用户手动停止时 0x3B 还没到，电量仍在变）。
+	if _, err = tx.Exec(`UPDATE orders SET energy_wh=?,end_at=?,status='pending_settle',energy_final=1 WHERE id=?`, energyWh, at, order.ID); err != nil {
 		g.log.Printf("transaction rejected: update order %d: %v", order.ID, err)
 		ack(0x01)
 		return
