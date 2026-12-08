@@ -25,8 +25,14 @@ func (a *App) markOfflinePiles() {
 	if n, _ := res.RowsAffected(); n > 0 {
 		a.logf("piles marked offline: %d (no heartbeat for over %s)", n, pileOfflineTimeout)
 	}
-	// 离线桩上的枪不可能还在充电，一并回置为空闲，
-	// 否则后台会看到「桩离线但枪在充电」的矛盾状态。
-	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE status='charging'
-		AND pile_id IN (SELECT id FROM piles WHERE status='offline')`)
+	// 注意：这里**不**直接把枪置为空闲。
+	//
+	// 桩掉线不代表充电已经结束 —— 桩可能只是断了网，物理上还在给车充电。
+	// 提前把枪置空会与「该枪仍有 charging 订单」的事实矛盾：
+	// 业务侧的 gunBusy 是按订单判忙的，结果是界面显示空闲、接口判定占用。
+	//
+	// 枪的释放统一由三个入口负责（互不重叠）：
+	//   - 桩端上报结束（0x3B，设备网关）
+	//   - 用户/运营手动停止、余额断电（releaseGun）
+	//   - 掉线看门狗超时收口（reapStaleChargingOrders）
 }

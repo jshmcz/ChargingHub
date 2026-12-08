@@ -203,6 +203,13 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(409, "该充电桩已停用，无法启动充电"))
 		return
 	}
+	// 离线桩不得启动：0x34 启机指令会先落库等桩上线后补发，
+	// 桩若几小时后才恢复联网，就会在用户早已离开的车位上凭空开充并扣费。
+	// 即使指令带有效期兜底，也不该让用户面对一个「可能几小时后才生效」的启动。
+	if g.PileStatus != "online" {
+		writeErr(w, fail(409, "充电桩当前不在线，无法启动充电，请稍后再试或联系场站管理员"))
+		return
+	}
 	st, err := a.getStation(g.StationID, s.TenantID)
 	if err != nil {
 		writeErr(w, fail(404, "场站不存在"))
@@ -275,11 +282,26 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 		a.Sender.SendCommand(g.DeviceNo, g.GunCode, "STOP", strconv.FormatInt(orderID, 10))
 	}
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
-	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE id=?`, g.ID)
-	_, _ = a.DB.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, now(), g.ID)
+	a.releaseGun(g.ID)
 	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_stopped", "充电已停止",
 		"订单 "+strconv.FormatInt(orderID, 10)+" 已停止充电，待结算。", g.ID)
 	writeJSON(w, http.StatusOK, true)
+}
+
+// releaseGun 释放一把枪：枪置为空闲，并关闭该枪上仍挂着的活跃预约。
+//
+// 所有「充电结束」的路径都必须走这里。此前各路径各写各的 SQL，
+// 结果出现两类状态不一致：
+//   - 0x3B（桩端上报结束）只改了订单，枪一直停在「充电中」，
+//     而 gunBusy 是按「该枪有 charging 订单」判忙的 —— 订单已结束、
+//     枪却永远显示占用，这把枪再也预约不了、也启动不了；
+//   - 桩离线巡检把枪置为空闲，却没关预约单，预约与枪状态对不上。
+func (a *App) releaseGun(gunID int64) {
+	if gunID <= 0 {
+		return
+	}
+	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE id=?`, gunID)
+	_, _ = a.DB.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, now(), gunID)
 }
 
 func (a *App) insertOrder(tenantID, stationID, gunID, tuID, reservationID int64) (int64, error) {
@@ -624,6 +646,9 @@ func (a *App) schedulerTick() {
 			"场站「"+st.Name+"」预约充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。", d.gid)
 	}
 
+	// 掉线看门狗：把「卡在 charging」的订单收口。
+	a.reapStaleChargingOrders()
+
 	rows, err = a.DB.Query(`SELECT o.id,o.tenant_id,o.gun_id,o.tenant_user_id,s.stop_threshold_cents,s.warn_threshold_cents
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.status='charging'`)
 	if err != nil {
@@ -702,9 +727,96 @@ func (a *App) stopOrderByScheduler(orderID, gunID int64, reason string) {
 		a.Sender.SendCommand(deviceNo, gunCode, "STOP", strconv.FormatInt(orderID, 10))
 	}
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
-	_, _ = a.DB.Exec(`UPDATE guns SET status='idle' WHERE id=?`, gunID)
-	_, _ = a.DB.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, now(), gunID)
+	a.releaseGun(gunID)
 	a.enqueueNotify(tid, a.userIDOfTenantUser(tuID), "auto_stopped", "充电已自动停止", reason+"，订单 "+strconv.FormatInt(orderID, 10)+" 待结算。", gunID)
+}
+
+// staleChargingFallbackMinutes 是配置缺失时的兜底看门狗时限（分钟）。
+const staleChargingFallbackMinutes = 30
+
+// reapStaleChargingOrders 收口「卡在 charging」的订单。
+//
+// 为什么需要：
+//
+// 充电订单只有在收到 0x3B（桩端上报结束）时才会离开 charging 状态。
+// 但桩断网、启机指令根本没被桩接受、或者桩直接掉电时，这些 0x3B 永远不会来，
+// 订单就永远停在 charging。后果是：
+//   - 结算超时流程只处理 pending_settle，charging 订单永远不会结算，
+//     用户的钱一直挂着；
+//   - gunBusy 按「该枪有 charging 订单」判忙，这把枪被永久占用，
+//     再也预约不了、也启动不了；
+//   - 预扣的余额被一直冻结，用户可用余额归零。
+//
+// 判定依据是「最后一次活动」= max(last_report_at, start_at)：
+// last_report_at 由 0x13 遥测刷新（充电中桩端每几秒上报一次），
+// 所以只要还在正常充电，这个时间戳就是新的。
+// 超时未刷新说明要么桩失联、要么这次充电压根没起来，两种情况都该收口。
+func (a *App) reapStaleChargingOrders() {
+	limitMin := a.Cfg.ChargeStaleMinutes
+	if limitMin <= 0 {
+		limitMin = staleChargingFallbackMinutes
+	}
+	cutoff := time.Now().Add(-time.Duration(limitMin) * time.Minute)
+
+	rows, err := a.DB.Query(`SELECT o.id,o.tenant_id,o.gun_id,o.tenant_user_id,o.start_at,o.last_report_at,o.energy_wh,
+		COALESCE(p.status,''),COALESCE(p.device_no,'')
+		FROM orders o JOIN guns g ON g.id=o.gun_id JOIN piles p ON p.id=g.pile_id
+		WHERE o.status='charging'`)
+	if err != nil {
+		return
+	}
+	type stale struct {
+		id, tid, gid, tu, wh int64
+		startAt, lastAt       string
+		pileStatus, deviceNo  string
+	}
+	var list []stale
+	for rows.Next() {
+		var s stale
+		if rows.Scan(&s.id, &s.tid, &s.gid, &s.tu, &s.startAt, &s.lastAt, &s.wh, &s.pileStatus, &s.deviceNo) == nil {
+			list = append(list, s)
+		}
+	}
+	rows.Close()
+
+	for _, s := range list {
+		// 活动基准：优先用最后一次遥测上报；还没上报过就用下单时间。
+		base, err := time.Parse(time.RFC3339, s.startAt)
+		if err != nil {
+			base = time.Now()
+		}
+		if s.lastAt != "" {
+			if t, e := time.Parse(time.RFC3339, s.lastAt); e == nil && t.After(base) {
+				base = t
+			}
+		}
+		if base.After(cutoff) {
+			continue
+		}
+		// 收口：订单转待结算（按最后一次上报的电量结算），并释放枪。
+		res, err := a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=? AND status='charging'`, now(), s.id)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		a.releaseGun(s.gid)
+		reason := "充电超时无数据上报"
+		if s.pileStatus == "offline" {
+			reason = "充电桩离线且长时间无数据上报"
+		}
+		a.logf("stale charging order %d reaped: %s (pile=%s status=%s energy=%dWh)",
+			s.id, reason, s.deviceNo, s.pileStatus, s.wh)
+		// 立刻按最后一次上报的电量结算：订单已经确认结束，继续挂着只会
+		// 让用户的预扣一直冻结。结算失败（如透支超限）时订单仍留在
+		// pending_settle，由结算超时流程或人工结算兜底。
+		if err := a.settleOrder(s.id); err != nil {
+			a.logf("stale charging order %d settle deferred: %v", s.id, err)
+		}
+		a.enqueueNotify(s.tid, a.userIDOfTenantUser(s.tu), "auto_stopped", "充电已结束",
+			reason+"，订单 "+strconv.FormatInt(s.id, 10)+" 已结束并按最后上报电量结算，充电枪已释放。", s.gid)
+	}
 }
 
 func moneyText(cents int64) string {

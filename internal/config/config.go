@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -20,6 +21,13 @@ type Config struct {
 	CORSOrigin string
 	// AllowInsecureSecret 允许使用弱 SECRET_KEY 启动（仅本地开发）。
 	AllowInsecureSecret bool
+	// ChargeStaleMinutes 充电订单的「无上报看门狗」时限（分钟）。
+	//
+	// 充电中的订单靠 0x13 遥测刷新 last_report_at。若桩断网或启机根本没成功，
+	// 该订单会永远停在 charging：这把枪被 gunBusy 判定为占用，再也预约不了、
+	// 也启动不了，订单还永远不会进入结算流程。
+	// 超过此时限仍无任何上报的订单会被判定为异常结束并收口。
+	ChargeStaleMinutes int
 	// Version 应用版本号，随构建注入。
 	Version string
 }
@@ -44,6 +52,7 @@ func Load() Config {
 		AdminInitialPassword: env("ADMIN_INITIAL_PASSWORD", ""),
 		CORSOrigin:           env("CORS_ORIGIN", ""),
 		AllowInsecureSecret:  strings.EqualFold(env("ALLOW_INSECURE_SECRET", ""), "true"),
+		ChargeStaleMinutes:  envInt("CHARGE_STALE_MINUTES", 30),
 		Version:              env("APP_VERSION", "dev"),
 	}
 	if err := cfg.validate(); err != nil {
@@ -80,4 +89,17 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envInt 读取整数型环境变量，非法或未设置时用 fallback。
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }
