@@ -31,15 +31,20 @@ cd web/mobile && npm install && npm run dev
 
 后端默认监听 8080（HTTP API + PC 管理端）与 35447（设备网关）。PC 管理端 `http://localhost:8080/`，手机端 `http://<服务器>:8080/m/`。
 
-首次启动会自动创建超级管理员：`admin / admin123`，登录后请先创建租户和租户管理员。
+首次启动会自动创建超级管理员 `admin`，初始口令为**一次性随机生成并打印到启动日志**（只出现一次），
+或用环境变量 `ADMIN_INITIAL_PASSWORD` 指定。**没有 `admin/admin123` 这套默认口令**，请从日志里取口令并在登录后立即修改。
 
 ## 编译与部署
 
 代码推送到 GitHub 后：
 
-1. 推送 `v*` 标签（例如 `git tag v1.8.0 && git push origin v1.8.0`），或在仓库 → Actions → **Build ChargingHub** → **Run workflow**
-2. 手动触发时填写 `image_tag`（例如 `v1.8.0`）→ 点绿色按钮
-3. 编译成功后镜像推送到 `ghcr.io/jshmcz/charginghub:v1.8.0` 和 `:latest`
+1. 推送 `v*` 标签（例如 `git tag v1.8.1 && git push origin v1.8.1`），或在仓库 → Actions → **Build ChargingHub** → **Run workflow**
+2. 手动触发时填写 `image_tag`（例如 `v1.8.1`）→ 点绿色按钮
+3. 编译成功后镜像推送到 `ghcr.io/jshmcz/charginghub:<image_tag>`；
+   **只有推送正式 `v*` 标签时才会额外推 `:latest`**，手动触发不会覆盖生产用的 `latest`
+
+> CI 说明：PR 只会跑后端测试与前端类型检查/构建，**不会构建镜像、也不会登录 GHCR**；
+> 写权限（`packages: write`）只授予真正推镜像的 build 作业。
 
 在服务器/NAS 上：
 
@@ -51,6 +56,20 @@ docker compose logs -f
 ```
 
 升级只需改 `docker-compose.yml` 的 `image` 标签，然后 `docker compose up -d`。
+
+### 数据目录属主（重要）
+
+容器内的服务进程以非 root 用户 `app`（uid/gid 10001）运行，
+但 compose 用的是 bind mount（`./data:/app/data`），**宿主目录的属主会覆盖镜像里的属主**——
+若 `./data` 属于 root，SQLite 会直接报 `unable to open database file` 起不来。
+
+镜像的启动脚本会先以 root 进入、把数据目录 `chown` 成 10001:10001，再降权执行服务进程，
+所以**正常情况下不需要手工处理**。只有当宿主机启用了 `root_squash`（NAS 共享目录常见）或只读挂载、
+导致 chown 失败时，才需要手动执行一次：
+
+```bash
+sudo chown -R 10001:10001 ./data
+```
 
 ### 数据库备份（WAL 模式）
 
@@ -80,9 +99,10 @@ docker compose up -d
 - `cmd/server`：程序入口
 - `internal/app`：业务 API、钱包、预约、订单、结算、SMTP、认证
 - `internal/device`：TCP 设备网关与协议解析
+- `docker/entrypoint.sh`：容器启动入口（修正数据目录属主后降权到非 root 运行）
 - `web/admin`：PC 管理端
 - `web/mobile`：手机 H5 端
-- `docs/API.md`：HTTP 接口契约
+- `docs/API.md`：HTTP 接口契约（含报表与导出接口）
 - `docs/DEVICE_PROTOCOL.md`：设备协议说明
 
 ## 环境变量
@@ -92,6 +112,7 @@ docker compose up -d
 | `PORT` | `8080` | HTTP 端口 |
 | `DEVICE_PORT` | `35447` | 设备 TCP 端口 |
 | `DB_PATH` | `data/charginghub.db` | SQLite 数据库路径 |
+| `DB_DIR` | `/app/data` | 容器内数据目录。启动脚本会把它 chown 成 10001:10001 后再降权运行 |
 | `SECRET_KEY` | 无（必填） | 用于加密 SMTP 密码。**未设置、仍是占位值或短于 16 位时程序直接启动失败**，避免带着弱密钥上线。本地开发可用 `ALLOW_INSECURE_SECRET=true` 临时跳过 |
 | `ADMIN_INITIAL_PASSWORD` | 随机生成 | 首次启动创建超管账号时的初始口令。未设置时程序生成随机口令并打印到启动日志（只出现一次），请及时登录修改 |
 | `CORS_ORIGIN` | 空（不限制） | 允许跨域的来源，逗号分隔。留空表示不额外限制 |

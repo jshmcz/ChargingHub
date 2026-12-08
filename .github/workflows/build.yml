@@ -14,9 +14,12 @@ on:
         required: true
         default: "v1.8.1"
 
+# 顶层权限收敛到最小：默认所有作业只有只读内容权限。
+# 之前顶层直接写 `packages: write`，于是 test / frontend 两个完全不涉及镜像的作业
+# 也拿到了包推送权限 —— 任何被诱导执行的工作流步骤（或第三方 Action 被投毒）
+# 都能往 GHCR 推任意镜像。写权限现在只下沉到真正需要它的 build 作业。
 permissions:
   contents: read
-  packages: write
 
 # 同一分支的并发构建互相取消，避免两次推送同时推同一个标签。
 concurrency:
@@ -26,6 +29,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,10 +47,12 @@ jobs:
         run: go vet ./...
 
   # 前端类型检查与构建单独作为门禁：
-      # 此前前端只在 Dockerfile 内构建，TS 报错要等到推镜像阶段才暴露，
-      # 而且 PR 完全没有触发，前端问题无法在合并前拦住。
+  # 此前前端只在 Dockerfile 内构建，TS 报错要等到推镜像阶段才暴露，
+  # 而且 PR 完全没有触发，前端问题无法在合并前拦住。
   frontend:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -63,7 +70,11 @@ jobs:
 
       - name: Install dependencies
         working-directory: web/${{ matrix.app }}
-        run: npm ci --registry=https://registry.npmmirror.com
+        # --ignore-scripts：依赖包的 install/postinstall 脚本是供应链投毒的常见入口，
+        # 装了就能在 CI 里执行任意代码。这里只装依赖不跑脚本；
+        # 已实测 vite6/esbuild0.25 与 vite5/esbuild0.21 均不依赖 postinstall 产物，
+        # esbuild 直接从平台包（@esbuild/linux-x64 等）解析二进制。
+        run: npm ci --ignore-scripts --registry=https://registry.npmmirror.com
 
       - name: Type check
         working-directory: web/${{ matrix.app }}
@@ -76,6 +87,14 @@ jobs:
   build:
     needs: [test, frontend]
     runs-on: ubuntu-latest
+    # PR 一律不构建镜像：PR（含 fork PR）不该拿到 GHCR 写权限，
+    # 更不该在 CI 里构建出可被误当成正式版推送的镜像。
+    # 需要验证「镜像能否构建成功」时，用 workflow_dispatch 手动触发。
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      # 唯一持有包写权限的作业。
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -90,14 +109,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # latest 只跟随正式版 tag 推送。
+      # 之前无论什么触发方式都会推 :latest，手动构建一次临时版本就把生产镜像顶掉了。
+      - name: Resolve image tags
+        id: tags
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.image_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          primary="${INPUT_TAG:-$REF_NAME}"
+          echo "primary=$primary" >> "$GITHUB_OUTPUT"
+          if [ "$REF_TYPE" = "tag" ] && [ "$EVENT_NAME" = "push" ]; then
+            echo "latest=ghcr.io/jshmcz/charginghub:latest" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: |
-            ghcr.io/jshmcz/charginghub:${{ github.event.inputs.image_tag || github.ref_name }}
-            ghcr.io/jshmcz/charginghub:latest
+            ghcr.io/jshmcz/charginghub:${{ steps.tags.outputs.primary }}
+            ${{ steps.tags.outputs.latest }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false

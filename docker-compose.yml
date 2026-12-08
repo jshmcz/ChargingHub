@@ -1,6 +1,6 @@
 services:
   charginghub:
-    image: ghcr.io/jshmcz/charginghub:v1.8.0
+    image: ghcr.io/jshmcz/charginghub:v1.8.1
     container_name: charginghub
     restart: unless-stopped
     ports:
@@ -18,9 +18,19 @@ services:
       ADMIN_INITIAL_PASSWORD: "${ADMIN_INITIAL_PASSWORD:-}"
       # 允许的跨域来源，逗号分隔；留空表示不限制（仅建议内网自用时留空）。
       CORS_ORIGIN: "${CORS_ORIGIN:-}"
-      APP_VERSION: "v1.8.0"
+      APP_VERSION: "v1.8.1"
+      # 数据目录。容器入口脚本会以 root 进入、把它 chown 成 uid 10001 后再降权运行，
+      # 因此 bind mount 出来的宿主目录属主不对时也能自动修正。
+      DB_DIR: /app/data
     volumes:
+      # bind mount：数据目录在宿主机直接可见，便于备份与迁移。
+      # 注意宿主目录属主默认不是 10001，容器启动时会自动 chown 修正；
+      # 若宿主机开启了 root_squash / 只读挂载导致 chown 失败，
+      # 请手动执行一次：sudo chown -R 10001:10001 ./data
       - ./data:/app/data
+    # 不允许容器内进程通过 setuid 类二进制提权（服务进程本身已是 uid 10001）。
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 30s
