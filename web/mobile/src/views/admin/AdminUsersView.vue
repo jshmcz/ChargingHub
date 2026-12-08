@@ -134,11 +134,16 @@ async function saveUser(): Promise<void> {
   }
   editing.value = true
   try {
-    await adminApi.updateUser(editForm.id, {
+    // 姓名与邮箱是 users 表的全局字段，只有平台超管能改。
+    // 租户管理员提交这两个字段会被后端整单拒绝（403），这里按角色裁剪。
+    const payload: { status: string; email?: string; name?: string } = {
       status: editForm.status.trim(),
-      email: editForm.email.trim(),
-      name: editForm.name.trim(),
-    })
+    }
+    if (auth.role === 'super') {
+      payload.email = editForm.email.trim()
+      payload.name = editForm.name.trim()
+    }
+    await adminApi.updateUser(editForm.id, payload)
     showToast({ type: 'success', message: '保存成功' })
     editOpen.value = false
     await load()

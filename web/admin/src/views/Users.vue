@@ -366,11 +366,15 @@ async function update() {
   }
   saving.value = true
   try {
-    await usersApi.update(editing.value.id, {
-      name: editForm.name,
-      email: editForm.email,
-      status: editForm.status,
-    })
+    // 姓名与邮箱是 users 表的全局字段，被所有租户共享。
+    // 后端只允许平台超管修改这两个字段（否则「租户 A 停用用户 → 该用户在租户 B 也无法登录」）。
+    // 租户管理员提交这两个字段会被整单拒绝（403），所以这里按角色裁剪 payload。
+    const payload: { name?: string; email?: string; status: string } = { status: editForm.status }
+    if (auth.isSuper) {
+      payload.name = editForm.name
+      payload.email = editForm.email
+    }
+    await usersApi.update(editing.value.id, payload)
     ElMessage.success('保存成功')
     editVisible.value = false
     await load()
@@ -388,7 +392,10 @@ async function disableUser(row: User) {
     return
   }
   try {
-    await usersApi.update(row.id, { name: row.name, email: row.email, status: 'disabled' })
+    // 同上：禁用只改状态，不回传全局字段（否则非超管必得 403）。
+    await usersApi.update(row.id, auth.isSuper
+      ? { name: row.name, email: row.email, status: 'disabled' }
+      : { status: 'disabled' })
     ElMessage.success('已禁用')
     await load()
   } catch (error) {

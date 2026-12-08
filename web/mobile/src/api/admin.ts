@@ -12,8 +12,10 @@ export interface CreateUserPayload {
 
 export interface UpdateUserPayload {
   status: string
-  email: string
-  name: string
+  // 姓名与邮箱是全局字段，后端只允许平台超管修改；
+  // 租户管理员必须省略这两个字段，否则整单 403。
+  email?: string
+  name?: string
 }
 
 export const adminApi = {
@@ -41,7 +43,10 @@ export const adminApi = {
     return get<Tenant[]>('/tenants')
   },
 
-  createTenant(payload: { name: string; status?: string }): Promise<Tenant> {
+  // 建租户必须同时给出管理员手机号与初始密码：
+  // 后端 createTenant 强制要求这两项（否则建出来的租户没有管理员、无人能登录）。
+  // 早期这里只声明 name/status，一调必 400。
+  createTenant(payload: { name: string; adminPhone: string; adminPassword: string; status?: string }): Promise<Tenant> {
     return post<Tenant>('/tenants', payload)
   },
 

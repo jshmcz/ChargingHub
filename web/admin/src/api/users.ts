@@ -15,8 +15,10 @@ export interface CreateUserPayload {
 
 export interface UpdateUserPayload {
   status: Status
-  email: string
-  name: string
+  // 姓名与邮箱是 users 表的全局字段（所有租户共享），后端只允许平台超管修改。
+  // 因此对非超管而言这两个字段必须省略 —— 提交了会被后端整单拒绝（403）。
+  email?: string
+  name?: string
 }
 
 export const usersApi = {
