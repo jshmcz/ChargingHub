@@ -7,7 +7,6 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="600">
-        <el-table-column prop="id" label="ID" width="90" />
         <el-table-column prop="name" label="租户名称" min-width="180" />
         <el-table-column label="状态" width="120">
           <template #default="{ row }">

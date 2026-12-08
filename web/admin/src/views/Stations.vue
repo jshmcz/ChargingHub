@@ -249,9 +249,9 @@ async function load() {
 
 onMounted(() => {
   load()
-  fetch('/areas.json').then((r) => r.json()).then((d) => { areaOptions.value = d }).catch(() => {})
+  fetch('/areas.json').then((r) => r.json()).then((d) => { areaOptions.value = d }).catch((e) => ElMessage.error('行政区划数据加载失败：' + errorText(e)))
   if (auth.isSuper) {
-    tenantsApi.list().then((rows) => { tenants.value = rows }).catch(() => {})
+    tenantsApi.list().then((rows) => { tenants.value = rows }).catch((e) => ElMessage.error('租户列表加载失败：' + errorText(e)))
   }
 })
 

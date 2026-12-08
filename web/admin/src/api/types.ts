@@ -9,7 +9,11 @@ export type Status = string
 export type OrderStatus = 'charging' | 'pending_settle' | 'settled' | string
 export type ReservationStatus = 'pending' | 'active' | 'cancelled' | 'completed' | string
 export type GunStatus = 'idle' | 'reserved' | 'charging' | 'offline' | string
-export type PileStatus = 'online' | 'offline' | 'disabled' | string
+/**
+ * 桩的设备连通状态（由设备心跳自动维护，运营不可手工设置）：
+ * pending 从未接入 / online 心跳正常 / offline 心跳超时。
+ */
+export type PileStatus = 'pending' | 'online' | 'offline' | string
 export type LedgerType = 'recharge' | 'refund' | 'charge' | 'settle' | string
 
 export interface LoginUser {
@@ -46,6 +50,7 @@ export interface User {
   name: string
   role?: Role
   tenantId?: number | null
+  tenantName?: string
   status?: Status
   balanceCents?: number
   createdAt?: string
@@ -87,8 +92,10 @@ export interface Pile {
   id: number
   stationId: number
   deviceNo: string
-  secret: string
+  /** 设备连通状态，由心跳自动维护 */
   status: PileStatus
+  /** 运营启用开关：false 表示该桩已停用，拒绝新的充电启动 */
+  enabled?: boolean
   notifyEnabled?: boolean
   stationName?: string
   tenantName?: string
@@ -162,6 +169,10 @@ export interface Order {
   serviceFeeCents?: number
   tariffDetail?: {
     mode?: string
+    meteredEnergyWh?: number
+    billedEnergyWh?: number
+    lossPercent?: number
+    lossEnergyWh?: number
     energyFeeCents?: number
     serviceFeeCents?: number
     segments?: { period: string; from: string; to: string; energyWh: number; billedEnergyWh?: number; energyFeeCents: number; serviceFeeCents: number }[]

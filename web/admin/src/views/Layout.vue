@@ -29,6 +29,7 @@
         <div class="app-header-right">
           <el-tag size="small" effect="dark">{{ roleLabel }}</el-tag>
           <span class="text-muted">{{ auth.user?.name || auth.user?.phone || '' }}</span>
+          <el-button size="small" @click="pwdVisible = true">修改密码</el-button>
           <el-button size="small" @click="handleLogout">退出</el-button>
         </div>
       </el-header>
@@ -36,15 +37,37 @@
         <router-view />
       </el-main>
     </el-container>
+
+    <el-dialog v-model="pwdVisible" title="修改密码" width="420px">
+      <el-form ref="pwdFormRef" :model="pwdForm" :rules="pwdRules" label-width="90px">
+        <el-form-item label="原密码" prop="oldPassword">
+          <el-input v-model="pwdForm.oldPassword" type="password" show-password autocomplete="current-password" />
+        </el-form-item>
+        <el-form-item label="新密码" prop="newPassword">
+          <el-input v-model="pwdForm.newPassword" type="password" show-password autocomplete="new-password" />
+        </el-form-item>
+        <el-form-item label="确认密码" prop="confirmPassword">
+          <el-input v-model="pwdForm.confirmPassword" type="password" show-password autocomplete="new-password" />
+        </el-form-item>
+      </el-form>
+      <div class="text-muted" style="font-size: 12px">
+        修改成功后当前账号的所有登录会话都会失效，需要用新密码重新登录。
+      </div>
+      <template #footer>
+        <el-button @click="pwdVisible = false">取消</el-button>
+        <el-button type="primary" :loading="pwdSaving" @click="submitPassword">确定</el-button>
+      </template>
+    </el-dialog>
   </el-container>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { appRoutes } from '@/router/routes'
+import { authApi } from '@/api/auth'
 import type { Role } from '@/api/types'
 
 const route = useRoute()
@@ -91,5 +114,51 @@ async function handleLogout() {
   }
   await auth.logout()
   router.push('/login')
+}
+
+// 自助改密：校验原密码，成功后所有会话失效，需跳回登录页重新登录。
+const pwdVisible = ref(false)
+const pwdSaving = ref(false)
+const pwdFormRef = ref<FormInstance>()
+const pwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
+
+const pwdRules: FormRules = {
+  oldPassword: [{ required: true, message: '请输入原密码', trigger: 'blur' }],
+  newPassword: [
+    { required: true, message: '请输入新密码', trigger: 'blur' },
+    { min: 6, message: '密码长度至少 6 位', trigger: 'blur' },
+  ],
+  confirmPassword: [
+    { required: true, message: '请再次输入新密码', trigger: 'blur' },
+    {
+      validator: (_rule, value: string, callback: (error?: Error) => void) => {
+        if (value !== pwdForm.newPassword) callback(new Error('两次输入的密码不一致'))
+        else callback()
+      },
+      trigger: 'blur',
+    },
+  ],
+}
+
+async function submitPassword() {
+  if (!pwdFormRef.value) return
+  try {
+    await pwdFormRef.value.validate()
+  } catch {
+    return
+  }
+  pwdSaving.value = true
+  try {
+    await authApi.changePassword(pwdForm.oldPassword, pwdForm.newPassword)
+    ElMessage.success('密码已修改，请重新登录')
+    pwdVisible.value = false
+    Object.assign(pwdForm, { oldPassword: '', newPassword: '', confirmPassword: '' })
+    await auth.logout()
+    router.push('/login')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '修改失败')
+  } finally {
+    pwdSaving.value = false
+  }
 }
 </script>

@@ -37,7 +37,7 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="260" fixed="right">
+        <el-table-column label="操作" width="320" fixed="right">
           <template #default="{ row }">
             <el-button
               v-if="auth.canRecharge && row.role === 'user'"
@@ -48,6 +48,14 @@
               充值
             </el-button>
             <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
+            <el-button
+              v-if="auth.isSuper || auth.isTenantAdmin"
+              link
+              type="warning"
+              @click="openResetPassword(row)"
+            >
+              重置口令
+            </el-button>
             <el-button
               v-if="row.status !== 'disabled'"
               link
@@ -130,6 +138,29 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="resetPwdVisible" title="重置用户口令" width="440px">
+      <el-form ref="resetPwdFormRef" :model="resetPwdForm" :rules="resetPwdRules" label-width="90px">
+        <el-form-item label="用户">
+          <span>{{ resetPwdUserName }}</span>
+        </el-form-item>
+        <el-form-item label="新口令" prop="newPassword">
+          <el-input v-model="resetPwdForm.newPassword" type="password" show-password />
+        </el-form-item>
+        <el-form-item label="确认口令" prop="confirmPassword">
+          <el-input v-model="resetPwdForm.confirmPassword" type="password" show-password />
+        </el-form-item>
+      </el-form>
+      <div class="text-muted" style="font-size: 12px">
+        重置后该用户在本租户的登录会话立即失效，需用新口令重新登录。
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button @click="resetPwdVisible = false">取消</el-button>
+          <el-button type="primary" :loading="resetPwdSaving" @click="submitResetPassword">确定</el-button>
+        </div>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="rechargeVisible" title="线下充值" width="480px">
       <el-form ref="rechargeFormRef" :model="rechargeForm" :rules="rechargeRules" label-width="90px">
         <el-form-item label="用户">
@@ -207,7 +238,7 @@ async function load() {
 onMounted(() => {
   load()
   if (auth.isSuper) {
-    tenantsApi.list().then((rows) => { tenants.value = rows }).catch(() => {})
+    tenantsApi.list().then((rows) => { tenants.value = rows }).catch((e) => ElMessage.error('租户列表加载失败：' + errorText(e)))
   }
 })
 
@@ -362,6 +393,59 @@ async function disableUser(row: User) {
     await load()
   } catch (error) {
     ElMessage.error(errorText(error))
+  }
+}
+
+// 超管重置他人口令
+const resetPwdVisible = ref(false)
+const resetPwdSaving = ref(false)
+const resetPwdFormRef = ref<FormInstance>()
+const resetPwdTarget = ref<User | null>(null)
+const resetPwdForm = reactive({ newPassword: '', confirmPassword: '' })
+
+const resetPwdRules: FormRules = {
+  newPassword: [
+    { required: true, message: '请输入新口令', trigger: 'blur' },
+    { min: 6, message: '口令长度至少 6 位', trigger: 'blur' },
+  ],
+  confirmPassword: [
+    { required: true, message: '请再次输入新口令', trigger: 'blur' },
+    {
+      validator: (_rule, value: string, callback: (error?: Error) => void) => {
+        if (value !== resetPwdForm.newPassword) callback(new Error('两次输入的口令不一致'))
+        else callback()
+      },
+      trigger: 'blur',
+    },
+  ],
+}
+
+const resetPwdUserName = computed(() =>
+  resetPwdTarget.value ? `${resetPwdTarget.value.name}（${resetPwdTarget.value.phone}）` : '',
+)
+
+function openResetPassword(row: User) {
+  resetPwdTarget.value = row
+  Object.assign(resetPwdForm, { newPassword: '', confirmPassword: '' })
+  resetPwdVisible.value = true
+}
+
+async function submitResetPassword() {
+  if (!resetPwdFormRef.value || !resetPwdTarget.value) return
+  try {
+    await resetPwdFormRef.value.validate()
+  } catch {
+    return
+  }
+  resetPwdSaving.value = true
+  try {
+    await usersApi.resetPassword(resetPwdTarget.value.id, resetPwdForm.newPassword)
+    ElMessage.success('口令已重置')
+    resetPwdVisible.value = false
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    resetPwdSaving.value = false
   }
 }
 

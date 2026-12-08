@@ -37,7 +37,7 @@ const baseUrl = ref('')
 const saving = ref(false)
 
 onMounted(() => {
-  platformApi.get().then((cfg) => { baseUrl.value = cfg.baseUrl || '' }).catch(() => {})
+  platformApi.get().then((cfg) => { baseUrl.value = cfg.baseUrl || '' }).catch(() => ElMessage.error('平台配置加载失败'))
 })
 
 async function save() {

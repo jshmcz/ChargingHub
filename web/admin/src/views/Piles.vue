@@ -39,11 +39,21 @@
             <el-tag type="success" size="small">云快充 V1.6</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="110">
+        <el-table-column label="设备状态" width="110">
           <template #default="{ row }">
-            <el-tag :type="row.status === 'online' ? 'success' : 'info'">
-              {{ statusText(row.status) }}
+            <el-tag :type="deviceStatusTagType(row.status)">
+              {{ deviceStatusText(row.status) }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="启用" width="100">
+          <template #default="{ row }">
+            <el-switch
+              :model-value="row.enabled !== false"
+              active-text="开"
+              inactive-text="关"
+              @change="(val: boolean) => toggleEnabled(row, val)"
+            />
           </template>
         </el-table-column>
         <el-table-column label="邮件通知" width="110">
@@ -59,9 +69,6 @@
         <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openGuns(row)">查看枪</el-button>
-            <el-button link type="primary" @click="toggleStatus(row)">
-              {{ row.status === 'online' ? '停用' : '启用' }}
-            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -188,10 +195,18 @@ function stationName(stationId: number): string {
   return stations.value.find((item) => item.id === stationId)?.name ?? String(stationId)
 }
 
-function statusText(status: string): string {
+/** 设备连通状态：由设备心跳自动维护，运营侧只读 */
+function deviceStatusText(status: string): string {
   if (status === 'online') return '在线'
   if (status === 'offline') return '离线'
-  return status
+  if (status === 'pending') return '未接入'
+  return status || '未知'
+}
+
+function deviceStatusTagType(status: string): 'success' | 'info' | 'warning' {
+  if (status === 'online') return 'success'
+  if (status === 'pending') return 'warning'
+  return 'info'
 }
 
 function gunStatusText(status: string): string {
@@ -204,12 +219,12 @@ function gunStatusText(status: string): string {
   return map[status] || status
 }
 
-async function toggleStatus(row: Pile) {
-  const next = row.status === 'online' ? 'offline' : 'online'
+/** 启用/停用：仅影响是否接受新的充电启动，与设备在线状态无关 */
+async function toggleEnabled(row: Pile, enabled: boolean) {
   try {
-    await pilesApi.updateStatus(row.id, next)
-    row.status = next
-    ElMessage.success('状态已更新')
+    await pilesApi.updateEnabled(row.id, enabled)
+    row.enabled = enabled
+    ElMessage.success(enabled ? '已启用该充电桩' : '已停用该充电桩')
   } catch (error) {
     ElMessage.error(errorText(error))
   }

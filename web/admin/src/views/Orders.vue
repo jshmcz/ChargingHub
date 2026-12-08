@@ -20,6 +20,21 @@
 
     <div class="table-wrap">
       <el-table :data="pagedList" border v-loading="loading" min-width="940">
+        <el-table-column type="expand">
+          <template #default="{ row }">
+            <div v-if="row.tariffDetail?.segments?.length" class="tariff-detail">
+              <div class="detail-title">计费明细（{{ row.tariffDetail.segments.length }} 段）</div>
+              <div v-for="(seg, i) in row.tariffDetail.segments" :key="i" class="detail-row">
+                <span>{{ seg.period }} · {{ seg.from }} ~ {{ seg.to }}</span>
+                <span>
+                  {{ (seg.energyWh / 1000).toFixed(2) }} 度<template v-if="seg.billedEnergyWh && seg.billedEnergyWh !== seg.energyWh"> → 计费 {{ (seg.billedEnergyWh / 1000).toFixed(2) }} 度</template>
+                  · ¥{{ formatCents(seg.energyFeeCents + seg.serviceFeeCents) }}
+                </span>
+              </div>
+            </div>
+            <div v-else class="text-muted text-small">无分时计费明细（统一电价或无上报轨迹）</div>
+          </template>
+        </el-table-column>
         <el-table-column prop="id" label="订单号" width="100" />
         <el-table-column prop="name" label="用户姓名" min-width="120" />
         <el-table-column prop="phone" label="手机号" min-width="140" />
@@ -150,3 +165,22 @@ async function settle(row: Order) {
   }
 }
 </script>
+
+<style scoped>
+.tariff-detail {
+  padding: 8px 16px;
+  background: var(--el-fill-color-light);
+}
+.detail-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.detail-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 3px 0;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+</style>

@@ -23,4 +23,10 @@ export const usersApi = {
   list: (keyword?: string) => http.get<User[]>('/users', { keyword }),
   create: (body: CreateUserPayload) => http.post<User>('/users', body),
   update: (id: number, body: UpdateUserPayload) => http.put<User>(`/users/${id}`, body),
+  /**
+   * 重置指定用户口令，成功后该用户全部会话失效。
+   * 超管可重置任意用户；租户管理员仅可重置本租户独占的用户。
+   */
+  resetPassword: (id: number, newPassword: string) =>
+    http.post<boolean>(`/users/${id}/password`, { newPassword }),
 }
