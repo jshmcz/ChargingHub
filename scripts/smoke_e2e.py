@@ -140,9 +140,16 @@ code, r = api("POST", "/api/users", TT, {
     "phone": "13900000002", "password": "Test@123456", "name": "张三", "role": "user",
     "tenantId": 1, "confirmPhone": "13900000002"})
 check("创建充电用户", code == 200 and r.get("code") == 0, str(r)[:100])
+# 用户 id 从创建响应里取，不再硬编码 —— 否则库里已有同名用户时 id 会漂移，
+# 后续充值/退款会打到别的用户身上，出现"结算后可立即退款"误报。
+USER_ID = (r.get("data") or {}).get("id")
+if not USER_ID:
+    print(f"[FATAL] 未能取得充电用户 id：{r}")
+    sys.exit(2)
+print(f"       充电用户 id = {USER_ID}")
 
 code, r = api("POST", "/api/wallet/recharge", TT, {
-    "userId": 3, "amountCents": 50000, "method": "cash", "voucherNo": "V001",
+    "userId": USER_ID, "amountCents": 50000, "method": "cash", "voucherNo": "V001",
     "remark": "冒烟测试充值", "bizNo": "smoke-recharge-001"})
 check("钱包充值 500 元", code == 200 and r.get("code") == 0, str(r)[:100])
 
@@ -264,19 +271,29 @@ if f:
 time.sleep(0.6)
 code, r = api("GET", "/api/orders", TT)
 o = [x for x in r["data"] if x["id"] == ORDER][0]
-check("订单转为 pending_settle", o["status"] == "pending_settle", f"status={o['status']}")
 check("订单电量更新为 12345 Wh", o["energyWh"] == 12345, f"energyWh={o['energyWh']}")
+check("订单返回 gunId（H5 停止充电按钮依赖）", o.get("gunId") == GUN["id"],
+      f"gunId={o.get('gunId')} want {GUN['id']}")
 
 code, r = api("GET", "/api/guns", TT)
 g2 = [g for g in r["data"] if g["id"] == GUN["id"]][0]
 check("枪已释放为 idle（0x3B 同事务收口）", g2.get("status") == "idle", f"status={g2.get('status')}")
 
-# ---------- 6. 结算 ----------
-code, r = api("POST", f"/api/orders/{ORDER}/settle", TT)
-check("人工结算", code == 200 and r.get("code") == 0, str(r)[:160])
-
-code, r = api("GET", "/api/orders", TT)
-o = [x for x in r["data"] if x["id"] == ORDER][0]
+# ---------- 6. 结算（0x3B 确认终值后应自动结算，不需人工干预） ----------
+#
+# 早期实现要等 settlement_timeout_hours（默认 24 小时）才结算，
+# 用户刚充完电钱不扣、预扣冻结额一直占着、退款也被「存在未闭合订单」挡住。
+# 现在 0x3B 确认终值后，调度器下一轮即完成结算。
+print("       等待调度器自动结算（最多 20 秒）…")
+settled = False
+for _ in range(20):
+    time.sleep(1)
+    code, r = api("GET", "/api/orders", TT)
+    o = [x for x in r["data"] if x["id"] == ORDER][0]
+    if o["status"] == "settled":
+        settled = True
+        break
+check("0x3B 后自动结算（无需人工干预）", settled, f"status={o['status']}")
 check("订单状态 = settled", o["status"] == "settled", f"status={o['status']}")
 print(f"       订单金额：amount={o.get('amountCents')} 电费={o.get('energyFeeCents')} 服务费={o.get('serviceFeeCents')}")
 
@@ -288,6 +305,11 @@ check("结算后余额已扣款", wal["balanceCents"] == bal_before - o["amountC
       f"balance={wal['balanceCents']} (前 {bal_before} - {o['amountCents']})")
 check("结算后可用余额 = 余额 - 冻结", wal.get("availableCents") == wal["balanceCents"] - wal["frozenCents"],
       f"available={wal.get('availableCents')} balance={wal['balanceCents']} frozen={wal['frozenCents']}")
+
+# ---------- 6b. 结算后应可立即退款（早期被「存在未闭合订单」永久阻塞） ----------
+code, r = api("POST", "/api/wallet/refund", TT, {
+    "userId": USER_ID, "amountCents": 100, "method": "cash", "bizNo": "smoke-refund-after-settle"})
+check("结算后可立即退款", code == 200 and r.get("code") == 0, str(r)[:160])
 
 # ---------- 7. 报表 ----------
 code, r = api("GET", "/api/dashboard/stats", TT)
