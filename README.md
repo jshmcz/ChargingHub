@@ -10,8 +10,8 @@
 4. **钱包**：线下充值/退款全部走 append-only 流水；退款只退当前余额；存在充电中/待结算订单或未关闭预约单时拒绝退款，已结算历史订单不拦截。
 5. **余额控制**：启动门槛默认 50 元，低于 20 元自动断电，低于 30 元邮件预警；三个阈值均可在场站配置。
 6. **结算**：设备上报充电结束后超过 24 小时（场站可配）自动按最后上报数据结算，也支持手动结算。
-7. **SMTP 通知**：租户级配置 + 桩级开关（每个桩可单独关闭邮件通知），异步发送，记录每次发送状态。事件包括预约、启动、失败、完成、结算、余额预警、充值/退款到账。
-8. **设备接入**：按云快充 V1.6 标准实现 TCP 网关（8768），支持 0x68 标准帧、BCD 桩号登录（无需密钥）、心跳、计费模型下发（含 48 段分时费率与计损比例）、实时监测、交易记录、远程启停与指令补发；BMS 过程帧静默忽略，暂不做离线卡、并充、OTA。
+7. **SMTP 通知**：租户级配置 + 桩级开关（每个桩可单独关闭邮件通知），异步发送，记录每次发送状态。事件包括 `reserved`/`reservation_cancelled`/`reservation_failed`、`charge_started`/`charge_stopped`/`auto_stopped`、`settled`、`low_balance`、`recharge`/`refund`。
+8. **设备接入**：按云快充 V1.6 标准实现 TCP 网关（35447），支持 0x68 标准帧、BCD 桩号登录（无需密钥）、心跳、计费模型下发（48 段分时费率，计损比例按协议置 0）、实时监测、交易记录、远程启停与指令补发；损耗由平台按场站百分比统一计算，桩端计损值不重复计入。BMS 过程帧静默忽略，暂不做离线卡、并充、OTA。
 9. **角色**：平台超管 / 租户管理员 / 充电用户三种；原"操作员"已并入租户管理员。租户管理员拥有本租户全部业务权限（含预约、充值/退款、SMTP）。
 
 ## 本地运行
@@ -26,7 +26,7 @@ cd web/admin && npm install && npm run dev
 cd web/mobile && npm install && npm run dev
 ```
 
-后端默认监听 8080（HTTP API + PC 管理端）与 8768（设备网关）。PC 管理端 `http://localhost:8080/`，手机端 `http://<服务器>:8080/m/`。
+后端默认监听 8080（HTTP API + PC 管理端）与 35447（设备网关）。PC 管理端 `http://localhost:8080/`，手机端 `http://<服务器>:8080/m/`。
 
 首次启动会自动创建超级管理员：`admin / admin123`，登录后请先创建租户和租户管理员。
 
@@ -47,7 +47,28 @@ docker compose up -d
 docker compose logs -f
 ```
 
-升级只需改 `docker-compose.yml` 的 `image` 标签，然后 `docker compose up -d`。数据库文件在 `./data/charginghub.db`，备份直接复制该文件（停止容器后复制最安全）。
+升级只需改 `docker-compose.yml` 的 `image` 标签，然后 `docker compose up -d`。
+
+### 数据库备份（WAL 模式）
+
+数据库开启了 SQLite WAL（`journal_mode=WAL`），数据不只在 `charginghub.db` 里，
+最近的写入还留在同目录的 `charginghub.db-wal`（预写日志）和 `charginghub.db-shm`（共享内存索引）两个文件里。
+**只复制 `.db` 文件会丢掉尚未 checkpoint 的事务**，恢复后可能出现「订单在桩端有、平台没有」的对不上。
+
+备份方式二选一：
+
+```bash
+# 方式一（推荐）：用 sqlite3 的在线备份命令，不停服也能拿到一致快照
+sqlite3 ./data/charginghub.db ".backup './data/charginghub-$(date +%F).db'"
+
+# 方式二：停容器后整目录复制（.db + .db-wal + .db-shm 三个文件都要带上）
+docker compose down
+cp -a ./data ./data-backup-$(date +%F)
+docker compose up -d
+```
+
+升级时若涉及数据库结构变更（新增列/改约束），程序启动会自动执行迁移，
+迁移前建议先按上面的方式备份一份。
 
 > 私有仓库的 GHCR 镜像需要先 `echo <PAT> | docker login ghcr.io -u jshmcz --password-stdin`，PAT 需 `read:packages` 权限。
 
@@ -66,8 +87,11 @@ docker compose logs -f
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP 端口 |
-| `DEVICE_PORT` | `8768` | 设备 TCP 端口 |
+| `DEVICE_PORT` | `35447` | 设备 TCP 端口 |
 | `DB_PATH` | `data/charginghub.db` | SQLite 数据库路径 |
-| `SECRET_KEY` | `dev-secret-change-me` | 用于加密 SMTP 密码，部署前务必修改 |
+| `SECRET_KEY` | 无（必填） | 用于加密 SMTP 密码。**未设置、仍是占位值或短于 16 位时程序直接启动失败**，避免带着弱密钥上线。本地开发可用 `ALLOW_INSECURE_SECRET=true` 临时跳过 |
+| `ADMIN_INITIAL_PASSWORD` | 随机生成 | 首次启动创建超管账号时的初始口令。未设置时程序生成随机口令并打印到启动日志（只出现一次），请及时登录修改 |
+| `CORS_ORIGIN` | 空（不限制） | 允许跨域的来源，逗号分隔。留空表示不额外限制 |
+| `ALLOW_INSECURE_SECRET` | `false` | 仅本地开发用：允许使用弱 `SECRET_KEY` 启动 |
 | `STATIC_DIR` | `web/admin/dist` | PC 前端静态目录 |
 | `MOBILE_DIR` | `web/mobile/dist` | 手机 H5 静态目录 |

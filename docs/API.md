@@ -27,6 +27,14 @@
   - 同 deviceId 重复登录复用原会话；不同 deviceId 登录踢掉该用户全部旧会话。
 - `GET /api/me` → 同上（无 token 字段）
 - `POST /api/logout`
+- `PUT /api/me/password` body `{oldPassword,newPassword}` → 自助改密（所有角色）
+  - 必须校验原密码；新密码至少 6 位且不能是 `admin123`/`123456`/`password`/`admin`/`111111`/`000000`/`abc123` 这类弱口令。
+  - **改密成功后该用户的全部会话立即失效**，客户端需清空本地 token 并跳回登录页。
+
+## 健康检查
+
+- `GET /healthz`（或 `GET /api/health`）→ 免鉴权。DB 可用返回 200 `{"status":"ok"}`，不可用返回 503 `{"status":"degraded"}`。
+  - 探针带 2 秒超时：在单连接池（`SetMaxOpenConns(1)`）下，DB 卡死时探针不能反过来把业务请求饿死。
 
 ## 超管
 
@@ -35,6 +43,12 @@
 - `POST /api/users` body `{phone,email,password,role,tenantId,name}`（超管/租户管理员创建用户；超管需传 tenantId，列表对超管显示全部租户用户并带 tenantName）
 - 超管（role=super）拥有全部接口权限；各列表接口（场站/桩/枪/用户/钱包/流水/预约/订单/通知）对超管返回全部租户数据并带 tenantName/tenantId。超管写操作需显式传 tenantId（场站/钱包），桩按所属场站反推租户。
 - `GET|PUT /api/platform/config`（仅超管）：全局对外域名，用于生成二维码。body `{baseUrl}`，如 `https://ff.dadaf.com:9010`。必须先配置才能下载二维码。
+- `POST /api/users/{id}/password` body `{newPassword}` → 重置指定用户口令（超管 / 租户管理员）
+  - 同样走弱口令校验。
+  - **超管**：可重置任意用户；重置后该用户全部会话立即失效。
+  - **租户管理员**：仅可重置「本租户关联、且未关联其它租户」的用户；重置后只踢该用户在本租户的会话。
+    跨租户用户（同一手机号加入多个租户）返回 403 —— 口令是全局属性，改动会影响其它租户，须由超管处理。
+  - 全局角色为 `super` 的账号，任何非超管均不可重置。
 
 ## 租户管理（tenant_admin / operator）
 
@@ -57,13 +71,16 @@
 - `PUT /api/stations/{id}`（同上字段）
 - `GET /api/stations/{id}/tariffs` → `{tariffMode,priceCentsPerKwh,serviceFeeCentsPerKwh,lossPercent,periods:[{id,name,start,end,priceCentsPerKwh,serviceCentsPerKwh}]}`；分时模式额外返回 `currentPriceCentsPerKwh`、`currentServiceFeeCentsPerKwh`、`currentPeriodName`（按北京时间匹配当前时段）。用于编辑回填及用户查看分时价格。
 - `GET /api/piles?keyword=`；keyword 按桩编号、所属场站名、所属租户名模糊过滤。
+  - 返回字段中 `status` 是**设备连通状态**（`pending` 未接入 / `online` 心跳正常 / `offline` 心跳超时），由设备心跳自动维护，运营侧不可手工设置；`enabled` 是**运营启用开关**（布尔），两者互相独立。
 - `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 14 位 = 场站 `areaCode`(6) + 全局流水(8，补 0)，对应云快充 V1.6 登录帧的 7 字节 BCD；枪编号 16 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
-  - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,gunCount,gunCodes[],qrTokens[]}`；`secret` 为历史兼容字段，云快充协议不使用，可忽略。
-- `PUT /api/piles/{id}` body `{status? ,notifyEnabled?}` → 可单独改状态或邮件通知开关
-- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`
+  - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,gunCount,gunCodes[],qrTokens[]}`。
+    **桩没有密钥字段**：云快充 V1.6 登录帧（0x01）只含桩编号与 CRC，历史遗留的 `secret` 列已从数据库删除，接口也不再返回。
+- `PUT /api/piles/{id}` body `{enabled?,notifyEnabled?}` → 改启用开关或邮件通知开关。
+  - `enabled=false` 表示**停用该桩**：不再接受新的充电启动（扫码启动、预约、预约到点自动启动都会被拒），但设备仍可连接并上报心跳，`status` 不受影响。停用不会中断进行中的订单。
+  - 兼容旧客户端：仍接受 `status` 字段，`active`/`disabled` 会被翻译成 `enabled`；传 `pending`/`online`/`offline` 会被忽略（设备态只能由心跳维护）；其它取值返回 400。
+- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`、`pileEnabled`（所属桩是否启用）
 - `GET /api/guns/{id}/qrcode` → 该枪二维码 PNG（内容 = 全局域名 + `/m/#/charge?token=<qrToken>`，单个下载；需先配域名）
-- `POST /api/piles/{id}/regenerate-secret`（历史兼容接口；云快充 V1.6 不校验设备密钥，无需调用）
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
@@ -75,12 +92,12 @@
 
 预约与订单：
 
-- `GET /api/reservations?keyword=` → 预约列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `gunCode`（18 位枪编号）、`stationName`、`name`、`phone`。租户管理员可查看并取消本租户全部预约。
+- `GET /api/reservations?keyword=` → 预约列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `gunCode`（16 位枪编号）、`stationName`、`name`、`phone`。租户管理员可查看并取消本租户全部预约。
 - `POST /api/reservations` body `{stationId,gunId}`
   - 启动时间 = 场站 `defaultStartTime`；当天已过则顺延次日；用户不可修改。
   - 创建时校验余额 ≥ `startThresholdCents`，枪不可被其他预约/充电占用。
 - `POST /api/reservations/{id}/cancel`
-- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（18 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
+- `GET /api/orders?keyword=` → 订单列表；keyword 按用户姓名或手机号模糊过滤（兼容 `userId`）；返回 `stationName`、`gunCode`（16 位枪编号）、`name`、`phone`、`startAt`/`startTime`、`endAt`/`endTime`、`energyWh`（表计电量）、`meteredEnergyWh`、`billedEnergyWh`（计费电量）、`lossPercent`、`energyFeeCents`、`serviceFeeCents`、`tariffDetail`（结算明细：`meteredEnergyWh`/`billedEnergyWh`/`lossPercent`/`lossEnergyWh`，各段 `energyWh` 为表计电量、`billedEnergyWh` 为该段计费电量，`mode` 为 `flat`/`tou`/`flat_fallback`）。
 - `POST /api/orders/{id}/settle`（手动结算，`pending_settle` → `settled`）
 
 通知配置：
@@ -111,17 +128,19 @@
 3. **钱包**：tenant_id + user_id 唯一；建用户时不建钱包，首次充值时按当前租户自动创建；所有变动写 append-only 流水；余额以流水为准。
 4. **启动**：余额 ≥ 场站 `startThresholdCents`（默认 50 元）。
 5. **跨租户同手机号**：用户主档按手机号全局唯一，可在多个租户各有一份关联和独立钱包；其他租户首次关联该手机号时须完整输入手机号二次确认。
-6. **编号**：桩号 = 6 位区划码 + 10 位流水 = 16 位；枪号 = 桩号 + 2 位枪序号 = 18 位；设备通信与展示统一用 18 位枪号。
+6. **编号**：桩号 = 6 位区划码 + 8 位流水 = 14 位；枪号 = 桩号 + 2 位枪序号 = 16 位；设备通信与展示统一用 16 位枪号。
 7. **二维码**：内容 = 全局域名 + `/m/#/charge?token=<随机令牌>`；扫码定位按令牌查库；域名由超管前置配置，改域名后旧码失效。
 8. **断电**：充电中余额 < 场站 `stopThresholdCents`（默认 20 元）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
 9. **退款**：仅退当前余额；存在 `charging` / `pending_settle` 订单或 `pending` / `active` 预约时拒绝；已结算订单不拦截。
 10. **结算**：设备上报结束后超过 `settlementTimeoutHours`（默认 24h）自动按最后上报数据结算。
 11. **通知**：SMTP 租户级配置，异步发送，事件包括预约提醒、启动成功/失败、充电完成、余额预警、充值/退款到账。
 12. **充电资费**：结算金额 = 电费 + 服务费。场站可配置损耗率 `lossPercent`，**计费电量 = 表计电量 × (1 + 损耗率)**（四舍五入到 Wh），电费和服务费均按计费电量计算。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，每段差值同样先放大损耗再计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。费用（分）= 计费电量（Wh）× 单价（分/度）÷ 1000（整数截断）；无有效快照的老订单回退到统一单价，避免漏算。结算明细写入 `tariff_detail`，含表计电量、计费电量、损耗率及各段计费电量；订单与用户端均展示电费、服务费和分段明细。
+13. **同名时段价格必须一致**：云快充 `0x0A` 计费模型只有尖/峰/平/谷四档费率槽，同名的两段（如早峰+晚峰）若电价或服务费不同，桩屏只能显示其中一档，与平台按时间匹配的账单必然对不上。配置入口因此拒绝同名不同价的时段；同名同价允许（`POST/PUT /api/stations` 返回 400 提示）。
+14. **停用桩与停用场站**：`piles.enabled=false`（停用桩）或 `stations.status != 'active'`（停用场站）时，扫码启动、创建预约、预约到点自动启动都会被拒（409）。停用不影响设备心跳与进行中的订单。
 
 ## 设备侧（非 HTTP）
 
-按《云快充 V1.6 交互协议》实现，TCP 长连接，端口 8768，详见 [DEVICE_PROTOCOL.md](DEVICE_PROTOCOL.md)。
+按《云快充 V1.6 交互协议》实现，TCP 长连接，端口 35447，详见 [DEVICE_PROTOCOL.md](DEVICE_PROTOCOL.md)。
 
 - 标准帧：0x68 + 数据长度 + 序列号 + 加密标志 + 帧类型 + 消息体 + CRC16（低字节在前，从序列号算起）。
 - 设备登录仅用 7 字节 BCD 桩编号（14 位），**不校验设备密钥**；桩端只需配置平台生成的桩编号。

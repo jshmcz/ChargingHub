@@ -1,0 +1,12 @@
+.git
+.github
+data
+**/node_modules
+**/dist
+**/.next
+**/.nuxt
+*.log
+.DS_Store
+.env
+.env.*
+!docs

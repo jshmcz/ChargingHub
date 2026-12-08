@@ -4,10 +4,31 @@ services:
     container_name: charginghub
     restart: unless-stopped
     ports:
-      - "8080:8080"
-      - "8768:8768"
+      - "10003:8080"   # 管理页 / + 手机 H5 /m/
+      - "35447:35447"  # 设备网关 TCP
     environment:
       TZ: Asia/Shanghai
-      SECRET_KEY: "请改成你自己的随机字符串"
+      PORT: "8080"
+      DEVICE_PORT: "35447"
+      # SECRET_KEY 用于加密 SMTP 密码等敏感数据，必须改成随机字符串：
+      #   openssl rand -hex 32
+      # 未设置或仍是占位值时服务会拒绝启动（fail-fast），避免带着公开已知的密钥上线。
+      SECRET_KEY: "${SECRET_KEY:?请先设置 SECRET_KEY 环境变量，例如 openssl rand -hex 32}"
+      # 首次部署创建超管时使用的初始口令；留空则自动生成一次性随机口令并打印到日志。
+      ADMIN_INITIAL_PASSWORD: "${ADMIN_INITIAL_PASSWORD:-}"
+      # 允许的跨域来源，逗号分隔；留空表示不限制（仅建议内网自用时留空）。
+      CORS_ORIGIN: "${CORS_ORIGIN:-}"
+      APP_VERSION: "v1.8.0"
     volumes:
       - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

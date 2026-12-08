@@ -4,19 +4,77 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "镜像标签，例如 v1.8.0"
+        description: "镜像标签，例如 v1.8.1"
         required: true
-        default: "v1.8.0"
+        default: "v1.8.1"
 
 permissions:
   contents: read
   packages: write
 
+# 同一分支的并发构建互相取消，避免两次推送同时推同一个标签。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Go vet
+        run: go vet ./...
+
+  # 前端类型检查与构建单独作为门禁：
+      # 此前前端只在 Dockerfile 内构建，TS 报错要等到推镜像阶段才暴露，
+      # 而且 PR 完全没有触发，前端问题无法在合并前拦住。
+  frontend:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [admin, mobile]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/${{ matrix.app }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web/${{ matrix.app }}
+        run: npm ci --registry=https://registry.npmmirror.com
+
+      - name: Type check
+        working-directory: web/${{ matrix.app }}
+        run: npx vue-tsc --noEmit -p tsconfig.json
+
+      - name: Build
+        working-directory: web/${{ matrix.app }}
+        run: npm run build
+
   build:
+    needs: [test, frontend]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -36,9 +94,10 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ghcr.io/jshmcz/charginghub:${{ github.event.inputs.image_tag || github.ref_name }}
             ghcr.io/jshmcz/charginghub:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: false
