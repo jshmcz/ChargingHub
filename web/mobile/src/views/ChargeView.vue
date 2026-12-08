@@ -236,7 +236,10 @@ onMounted(load)
             <div class="scan-code">{{ scannedGun.gunCode }}</div>
             <div class="scan-meta">
               <Tag :type="gunStatusType(scannedGun.status)" size="medium">{{ gunStatusText(scannedGun.status) }}</Tag>
-              <span class="muted">余额 ¥{{ formatCents(scannedGun.balanceCents) }}</span>
+              <span class="muted">可用余额 ¥{{ formatCents(scannedGun.balanceCents) }}</span>
+              <span v-if="(scannedGun.frozenCents ?? 0) > 0" class="muted">
+                （已预扣冻结 ¥{{ formatCents(scannedGun.frozenCents ?? 0) }}）
+              </span>
             </div>
           </template>
         </div>

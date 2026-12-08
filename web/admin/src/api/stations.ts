@@ -24,6 +24,10 @@ export interface StationInput {
   serviceFeeCentsPerKwh?: number
   lossPercent?: number
   tariffMode?: 'flat' | 'tou'
+  /** 启动充电时预扣冻结的金额（分），0 = 不预扣 */
+  preAuthCents?: number
+  /** 本场站允许的最大透支额度（分），0 = 用系统默认 */
+  maxOverdraftCents?: number
   periods?: TariffPeriodInput[]
 }
 

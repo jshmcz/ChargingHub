@@ -92,9 +92,9 @@ export const http = {
   delete<T>(path: string): Promise<T> {
     return request<T>(path, { method: 'DELETE' })
   },
-  /** 下载二进制文件（如二维码 PNG），返回 Blob。 */
-  async download(path: string, filename: string): Promise<void> {
-    const url = `${getBaseUrl()}${path}`
+  /** 下载二进制文件（如二维码 PNG、CSV 导出），返回 Blob。 */
+  async download(path: string, filename: string, params?: Record<string, QueryValue>): Promise<void> {
+    const url = `${getBaseUrl()}${path}${buildQuery(params)}`
     const token = localStorage.getItem(TOKEN_KEY)
     const headers = new Headers()
     if (token) headers.set('Authorization', `Bearer ${token}`)

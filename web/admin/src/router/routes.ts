@@ -72,6 +72,12 @@ export const appRoutes: RouteRecordRaw[] = [
     meta: { title: '订单管理', icon: 'List', roles: ['super', 'tenant_admin', 'operator', 'user'] },
   },
   {
+    path: '/reports',
+    name: 'Reports',
+    component: () => import('@/views/Reports.vue'),
+    meta: { title: '报表与对账', icon: 'TrendCharts', roles: ['super', 'tenant_admin', 'operator', 'user'] },
+  },
+  {
     path: '/smtp',
     name: 'SmtpConfig',
     component: () => import('@/views/SmtpConfig.vue'),

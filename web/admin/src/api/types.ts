@@ -75,6 +75,10 @@ export interface Station {
   currentServiceFeeCentsPerKwh?: number
   currentPeriodName?: string
   tariffMode?: 'flat' | 'tou'
+  /** 启动充电时预扣冻结的金额（分），0 = 不预扣 */
+  preAuthCents?: number
+  /** 本场站允许的最大透支额度（分），0 = 用全局默认 */
+  maxOverdraftCents?: number
   createdAt?: string
 }
 
@@ -113,6 +117,10 @@ export interface Wallet {
   name?: string
   phone?: string
   balanceCents: number
+  /** 已被「启动充电」预扣冻结的金额（分） */
+  frozenCents?: number
+  /** 可用余额（分）= balanceCents - frozenCents */
+  availableCents?: number
   status?: string
   frozen?: boolean
 }
@@ -181,6 +189,8 @@ export interface Order {
   endTime?: string
   settleAt?: string
   createdAt?: string
+  /** 桩端交易流水号（32 位），与桩屏显示一致，用于人工对账 */
+  tradeNo?: string
 }
 
 export interface SmtpConfig {

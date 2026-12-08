@@ -147,6 +147,11 @@ onMounted(load)
         <Cell title="默认启动时间" :value="station?.defaultStartTime || '-'" />
         <Cell title="启动门槛" :value="`¥${formatCents(station?.startThresholdCents)}`" />
         <Cell title="断电 / 预警门槛" :value="`¥${formatCents(station?.stopThresholdCents)} / ¥${formatCents(station?.warnThresholdCents)}`" />
+        <Cell
+          v-if="(station?.preAuthCents ?? 0) > 0"
+          title="启动预扣"
+          :value="`¥${formatCents(station?.preAuthCents)}（充电结算后释放）`"
+        />
         <Cell title="计费方式" :value="station?.tariffMode === 'tou' ? '分时电价' : '单一电价'" />
         <Cell
           title="电费 / 服务费"

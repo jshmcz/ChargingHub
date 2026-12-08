@@ -16,6 +16,7 @@
       />
       <el-button @click="load">查询</el-button>
       <el-button @click="keywordFilter = ''; load()">全部</el-button>
+      <el-button type="success" plain :loading="exporting" @click="doExport">导出 CSV</el-button>
     </div>
 
     <div class="table-wrap">
@@ -40,6 +41,12 @@
         <el-table-column prop="phone" label="手机号" min-width="140" />
         <el-table-column prop="stationName" label="场站" min-width="150" />
         <el-table-column prop="gunCode" label="枪编号" min-width="180" />
+        <el-table-column v-if="!auth.isEndUser" prop="tradeNo" label="交易流水号" min-width="240">
+          <template #default="{ row }">
+            <span v-if="row.tradeNo" class="text-muted">{{ row.tradeNo }}</span>
+            <span v-else class="text-muted">-</span>
+          </template>
+        </el-table-column>
         <el-table-column label="电量(度)" width="120">
           <template #default="{ row }">
             <div>{{ row.energyWh ? (row.energyWh / 1000).toFixed(2) : '-' }}</div>
@@ -101,12 +108,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ordersApi } from '@/api/orders'
+import { reportsApi } from '@/api/reports'
 import type { Order } from '@/api/types'
 import { formatCents, formatDate } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const loading = ref(false)
+const exporting = ref(false)
 const list = ref<Order[]>([])
 const keywordFilter = ref('')
 const page = ref(1)
@@ -130,6 +139,18 @@ async function load() {
     ElMessage.error(errorText(error))
   } finally {
     loading.value = false
+  }
+}
+
+async function doExport() {
+  exporting.value = true
+  try {
+    await reportsApi.exportOrders()
+    ElMessage.success('导出已开始，请查看浏览器下载')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    exporting.value = false
   }
 }
 

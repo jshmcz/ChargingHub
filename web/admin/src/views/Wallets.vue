@@ -26,6 +26,19 @@
         <el-table-column label="余额" min-width="140">
           <template #default="{ row }">{{ formatCents(row.balanceCents) }}</template>
         </el-table-column>
+        <el-table-column label="预扣冻结" min-width="120">
+          <template #default="{ row }">
+            <span v-if="(row.frozenCents ?? 0) > 0" class="frozen-amount">
+              {{ formatCents(row.frozenCents ?? 0) }}
+            </span>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="可用余额" min-width="130">
+          <template #default="{ row }">
+            {{ formatCents(row.availableCents ?? row.balanceCents) }}
+          </template>
+        </el-table-column>
         <el-table-column label="状态" width="110">
           <template #default="{ row }">
             <el-tag :type="row.status === 'frozen' ? 'danger' : 'success'">
@@ -229,6 +242,10 @@ async function submit() {
 
 <style scoped>
 .user-display {
+  font-weight: 600;
+}
+.frozen-amount {
+  color: #e6a23c;
   font-weight: 600;
 }
 </style>

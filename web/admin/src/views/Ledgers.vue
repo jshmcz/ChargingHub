@@ -16,6 +16,7 @@
       />
       <el-button @click="load">查询</el-button>
       <el-button @click="keywordFilter = ''; load()">全部</el-button>
+      <el-button type="success" plain :loading="exporting" @click="doExport">导出 CSV</el-button>
     </div>
 
     <div class="table-wrap">
@@ -66,12 +67,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ledgersApi } from '@/api/wallets'
+import { reportsApi } from '@/api/reports'
 import type { Ledger } from '@/api/types'
 import { formatCents, formatDate, ledgerKindText } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const loading = ref(false)
+const exporting = ref(false)
 const list = ref<Ledger[]>([])
 const keywordFilter = ref('')
 const page = ref(1)
@@ -95,6 +98,18 @@ async function load() {
     ElMessage.error(errorText(error))
   } finally {
     loading.value = false
+  }
+}
+
+async function doExport() {
+  exporting.value = true
+  try {
+    await reportsApi.exportLedgers()
+    ElMessage.success('导出已开始，请查看浏览器下载')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    exporting.value = false
   }
 }
 

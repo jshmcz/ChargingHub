@@ -21,9 +21,8 @@ import { tenantsApi } from '@/api/tenants'
 import { usersApi } from '@/api/users'
 import { stationsApi } from '@/api/stations'
 import { pilesApi } from '@/api/piles'
-import { ledgersApi, walletsApi } from '@/api/wallets'
-import { ordersApi } from '@/api/orders'
-import { reservationsApi } from '@/api/reservations'
+import { reportsApi } from '@/api/reports'
+import { walletsApi } from '@/api/wallets'
 import { formatCents } from '@/utils/format'
 
 interface Stat {
@@ -43,41 +42,50 @@ async function load() {
   loading.value = true
   try {
     if (auth.isSuper) {
-      const [tenants, users] = await Promise.all([tenantsApi.list(), usersApi.list()])
+      const [tenants, users, s] = await Promise.all([
+        tenantsApi.list(),
+        usersApi.list(),
+        reportsApi.stats(),
+      ])
       stats.value = [
         { label: '租户总数', value: String(tenants.length) },
         { label: '用户总数', value: String(users.length) },
+        { label: '今日收入', value: formatCents(s.today?.revenueCents ?? 0) },
+        { label: '本月收入', value: formatCents(s.month?.revenueCents ?? 0) },
+        { label: '订单总数', value: String(s.total?.orders ?? 0) },
+        { label: '充电中 / 待结算', value: `${s.running?.chargingOrders ?? 0} / ${s.running?.pendingSettleOrders ?? 0}` },
+        { label: '在线桩', value: `${s.devices?.online ?? 0} / ${s.devices?.piles ?? 0}` },
+        { label: '钱包总余额', value: formatCents(s.wallet?.totalBalanceCents ?? 0) },
       ]
     } else if (auth.isEndUser) {
-      const [wallet, ledgers, orders, reservations] = await Promise.all([
-        walletsApi.my(),
-        ledgersApi.my(),
-        ordersApi.my(),
-        reservationsApi.my(),
-      ])
+      const [wallet, s] = await Promise.all([walletsApi.my(), reportsApi.stats()])
       stats.value = [
         { label: '我的余额', value: formatCents(wallet.balanceCents) },
-        { label: '我的流水', value: String(ledgers.length) },
-        { label: '我的订单', value: String(orders.length) },
-        { label: '我的预约', value: String(reservations.length) },
+        { label: '预扣冻结', value: formatCents(wallet.frozenCents ?? 0) },
+        { label: '可用余额', value: formatCents(wallet.availableCents ?? wallet.balanceCents) },
+        { label: '我的订单', value: String(s.total?.orders ?? 0) },
+        { label: '充电中', value: String(s.running?.chargingOrders ?? 0) },
+        { label: '待结算', value: String(s.running?.pendingSettleOrders ?? 0) },
       ]
     } else {
-      const [stations, piles, users, wallets, orders, reservations] = await Promise.all([
+      const [stations, piles, users, s] = await Promise.all([
         stationsApi.list(),
         pilesApi.list(),
         usersApi.list(),
-        walletsApi.list(),
-        ordersApi.list(),
-        reservationsApi.list(),
+        reportsApi.stats(),
       ])
-      const totalBalance = wallets.reduce((sum, wallet) => sum + (wallet.balanceCents || 0), 0)
       stats.value = [
         { label: '场站总数', value: String(stations.length) },
         { label: '充电桩总数', value: String(piles.length) },
         { label: '用户总数', value: String(users.length) },
-        { label: '钱包总余额', value: formatCents(totalBalance) },
-        { label: '订单总数', value: String(orders.length) },
-        { label: '预约总数', value: String(reservations.length) },
+        { label: '今日收入', value: formatCents(s.today?.revenueCents ?? 0) },
+        { label: '本月收入', value: formatCents(s.month?.revenueCents ?? 0) },
+        { label: '今日电量(kWh)', value: ((s.today?.energyWh ?? 0) / 1000).toFixed(2) },
+        { label: '订单总数', value: String(s.total?.orders ?? 0) },
+        { label: '充电中 / 待结算', value: `${s.running?.chargingOrders ?? 0} / ${s.running?.pendingSettleOrders ?? 0}` },
+        { label: '在线桩', value: `${s.devices?.online ?? 0} / ${s.devices?.piles ?? 0}` },
+        { label: '钱包总余额', value: formatCents(s.wallet?.totalBalanceCents ?? 0) },
+        { label: '预扣冻结', value: formatCents(s.wallet?.frozenCents ?? 0) },
       ]
     }
   } catch (error) {

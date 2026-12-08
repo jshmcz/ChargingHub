@@ -49,10 +49,13 @@ onMounted(load)
     <div v-for="item in wallets" :key="item.id" class="balance-card">
       <div class="muted">{{ item.tenantName || '默认租户' }} · 钱包余额（元）</div>
       <div class="balance-amount">¥{{ formatCents(item.balanceCents) }}</div>
+      <div v-if="(item.frozenCents ?? 0) > 0" class="balance-user">
+        其中 ¥{{ formatCents(item.frozenCents ?? 0) }} 已预扣冻结，充电结算后释放
+      </div>
       <div v-if="item.name || item.phone" class="balance-user">{{ item.name || '' }} {{ item.phone || '' }}</div>
       <div class="balance-foot">
         <span v-if="item.status === 'frozen'" class="frozen">账户已冻结，请联系管理员</span>
-        <span v-else>充电启动与预约将校验该余额</span>
+        <span v-else>可用余额 ¥{{ formatCents(item.availableCents ?? item.balanceCents) }}，充电启动与预约将校验可用余额</span>
       </div>
     </div>
 

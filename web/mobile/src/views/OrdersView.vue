@@ -61,6 +61,7 @@ onMounted(load)
                   <span v-if="item.status === 'settled'">
                     电费 ¥{{ formatCents(item.energyFeeCents) }} · 服务费 ¥{{ formatCents(item.serviceFeeCents) }}
                   </span>
+                  <span v-if="item.tradeNo">流水号 {{ item.tradeNo }}</span>
                 </div>
               </template>
             </Cell>

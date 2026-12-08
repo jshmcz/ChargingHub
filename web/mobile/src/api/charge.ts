@@ -11,7 +11,12 @@ export interface GunByToken {
   stationId: number
   stationName: string
   stationAddress: string
+  /** 可用余额（分）= 账面余额 - 已预扣冻结 */
   balanceCents: number
+  /** 账面余额（分） */
+  totalBalanceCents?: number
+  /** 已被预扣冻结的金额（分） */
+  frozenCents?: number
 }
 
 export const chargeApi = {

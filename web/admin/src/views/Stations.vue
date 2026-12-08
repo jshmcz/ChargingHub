@@ -126,6 +126,18 @@
               <el-input-number v-model="form.warnYuan" :min="0" :precision="2" style="width: 100%" />
             </el-form-item>
           </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="启动预扣(元)">
+              <el-input-number v-model="form.preAuthYuan" :min="0" :max="100000" :precision="2" style="width: 100%" />
+              <div class="form-hint">启动充电时从用户余额冻结的金额；0 = 不预扣</div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="最大透支(元)">
+              <el-input-number v-model="form.maxOverdraftYuan" :min="0" :max="100000" :precision="2" style="width: 100%" />
+              <div class="form-hint">本场站允许的余额透支上限；0 = 用系统默认 200 元</div>
+            </el-form-item>
+          </el-col>
         </el-row>
 
         <el-divider content-position="left">充电资费</el-divider>
@@ -302,6 +314,8 @@ const form = reactive({
   startYuan: 50,
   stopYuan: 20,
   warnYuan: 30,
+  preAuthYuan: 0,
+  maxOverdraftYuan: 0,
   tariffMode: 'flat' as 'flat' | 'tou',
   priceYuan: 1.5,
   serviceYuan: 0,
@@ -363,6 +377,7 @@ function openCreate() {
     tenantId: tenants.value[0]?.id || 0,
     name: '', address: '', areaCodes: [], defaultStartTime: '22:00',
     settlementTimeoutHours: 24, startYuan: 50, stopYuan: 20, warnYuan: 30,
+    preAuthYuan: 0, maxOverdraftYuan: 0,
     tariffMode: 'flat', priceYuan: 1.5, serviceYuan: 0, lossPercent: 0,
     periods: defaultPeriods(),
   })
@@ -380,6 +395,8 @@ async function openEdit(row: Station) {
     startYuan: centsToYuan(row.startThresholdCents),
     stopYuan: centsToYuan(row.stopThresholdCents),
     warnYuan: centsToYuan(row.warnThresholdCents),
+    preAuthYuan: centsToYuan(row.preAuthCents ?? 0),
+    maxOverdraftYuan: centsToYuan(row.maxOverdraftCents ?? 0),
     tariffMode: row.tariffMode === 'tou' ? 'tou' : 'flat',
     priceYuan: centsToYuan(row.priceCentsPerKwh ?? 150),
     serviceYuan: centsToYuan(row.serviceFeeCentsPerKwh ?? 0),
@@ -429,6 +446,8 @@ async function save() {
     startThresholdCents: yuanToCents(form.startYuan),
     stopThresholdCents: yuanToCents(form.stopYuan),
     warnThresholdCents: yuanToCents(form.warnYuan),
+    preAuthCents: yuanToCents(form.preAuthYuan),
+    maxOverdraftCents: yuanToCents(form.maxOverdraftYuan),
     priceCentsPerKwh: yuanToCents(form.priceYuan),
     serviceFeeCentsPerKwh: yuanToCents(form.serviceYuan),
     lossPercent: form.lossPercent,
@@ -456,4 +475,5 @@ async function save() {
 <style scoped>
 .tariff-hint { font-size: 12px; color: #909399; margin: 4px 0 12px; line-height: 1.6; }
 .tariff-error { font-size: 12px; color: #f56c6c; margin-top: 8px; }
+.form-hint { font-size: 12px; color: #909399; line-height: 1.5; margin-top: 2px; }
 </style>

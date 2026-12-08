@@ -84,6 +84,8 @@ export interface Station {
   currentPriceCentsPerKwh?: number
   currentServiceFeeCentsPerKwh?: number
   currentPeriodName?: string
+  /** 启动充电时预扣冻结的金额（分），0 = 不预扣 */
+  preAuthCents?: number
   piles?: Pile[]
   guns?: Gun[]
   availableGuns?: number
@@ -165,6 +167,10 @@ export interface Wallet {
   name?: string
   phone?: string
   balanceCents: number
+  /** 已被「启动充电」预扣冻结的金额（分） */
+  frozenCents?: number
+  /** 可用余额（分）= balanceCents - frozenCents */
+  availableCents?: number
   status?: string
   frozen?: boolean
 }
@@ -257,6 +263,8 @@ export interface Order {
   endAt?: string
   createdAt?: string
   settledAt?: string
+  /** 桩端交易流水号（32 位），与桩屏显示一致 */
+  tradeNo?: string
 }
 
 export interface Notification {
