@@ -218,11 +218,32 @@ CREATE TABLE IF NOT EXISTS device_commands (
   gun_code TEXT NOT NULL DEFAULT '',
   command TEXT NOT NULL,
   payload TEXT NOT NULL DEFAULT '',
+  -- trade_no 是 START 指令携带的交易流水号（BCD 32 位）。
+  -- 0x33 应答带同一个流水号，用它才能把应答精确匹配到那一条指令；
+  -- 只按「该设备最新一条 pending」匹配会在同一桩同一枪并发启机时张冠李戴。
+  trade_no TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL,
-  acked_at TEXT NOT NULL DEFAULT ''
+  acked_at TEXT NOT NULL DEFAULT '',
+  -- expires_at 指令有效期：超时未送达的指令不再补发。
+  -- 早期实现里 pending 指令永久有效，桩几小时后恢复联网就会执行
+  -- 用户早已离开车位时下的「启动」指令，凭空开充并扣费。
+  expires_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_devcmd_device ON device_commands(device_no, status);
+-- order_anomalies 记录「平台账面」与「桩端上报」不一致的异常。
+-- 现场最常见的问题是「桩屏显示 35.00 元、平台账单 33.20 元」，
+-- 早期这类差异只写 stdout，容器重启或日志轮转后即丢失，无法对账。
+CREATE TABLE IF NOT EXISTS order_anomalies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL,
+  device_no TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  reported_wh INTEGER NOT NULL DEFAULT 0,
+  booked_wh INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_anomaly_order ON order_anomalies(order_id, id);
 CREATE TABLE IF NOT EXISTS platform_configs (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL DEFAULT '',
@@ -266,6 +287,8 @@ func migrateColumns(db *sql.DB) error {
 		{"guns", "gun_code", "TEXT NOT NULL DEFAULT ''"},
 		{"guns", "qr_token", "TEXT NOT NULL DEFAULT ''"},
 		{"device_commands", "gun_code", "TEXT NOT NULL DEFAULT ''"},
+		{"device_commands", "trade_no", "TEXT NOT NULL DEFAULT ''"},
+		{"device_commands", "expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"piles", "notify_enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"piles", "enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"notifications", "gun_id", "INTEGER NOT NULL DEFAULT 0"},
@@ -292,6 +315,11 @@ func migrateColumns(db *sql.DB) error {
 	// gun_code / qr_token 的唯一索引（旧库可能没有）
 	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_guns_code ON guns(gun_code)`)
 	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_guns_token ON guns(qr_token)`)
+	// 升级前遗留的 pending 指令：给它们补一个有效期，
+	// 否则「桩几小时后恢复联网就执行用户早已离开的启机指令」这个老问题
+	// 会通过历史数据继续存在。
+	_, _ = db.Exec(`UPDATE device_commands SET expires_at=? WHERE status='pending' AND (expires_at='' OR expires_at IS NULL)`,
+		time.Now().Add(time.Hour).Format(time.RFC3339))
 	// wallet_ledgers.biz_no 原为全局唯一：租户 A 抢先占用某单号后，
 	// 租户 B 的同号退款会命中幂等查询而被「吞掉」（用户实际收不到钱）。
 	// 改为租户内唯一。旧库的表级 UNIQUE 无法用 ALTER 改掉，需要重建表。

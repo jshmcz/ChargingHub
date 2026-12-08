@@ -11,6 +11,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// testFlowNo 是符合协议格式的交易流水号：
+// 桩号 7 位 + 枪号 2 位 + 年月日时分秒 12 位 + 自增序号 4 位 = 32 位。
+// 早期测试里把这个串写成了 34 位，多了两个 0；noToBCD 会截断到 32 位，
+// 于是「期望的流水号」与实际参与匹配的流水号不一致，掩盖了应答匹配逻辑的问题。
+const testFlowNo = "32068400000001012026010212000001"
+
 // deviceTestDB 建一套最小可用的设备侧测试库。
 // 注意：station_tariffs 的 id 必须唯一，早期版本两行都用 id=1 导致
 // 第二行（谷时段）插入失败，测试却用 Logf 而非 Fatalf 断言，把缺陷掩盖掉了。
@@ -23,12 +29,14 @@ func deviceTestDB(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 	for _, ddl := range []string{
 		`CREATE TABLE piles(id INTEGER PRIMARY KEY,device_no TEXT,status TEXT,last_seen_at TEXT,station_id INTEGER)`,
-		`CREATE TABLE guns(id INTEGER PRIMARY KEY,pile_id INTEGER,gun_no INTEGER,gun_code TEXT)`,
+		`CREATE TABLE guns(id INTEGER PRIMARY KEY,pile_id INTEGER,gun_no INTEGER,gun_code TEXT,status TEXT NOT NULL DEFAULT 'idle')`,
+		`CREATE TABLE reservations(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT NOT NULL DEFAULT 'pending',closed_at TEXT NOT NULL DEFAULT '')`,
 		// 字段的 NOT NULL/DEFAULT 必须与生产 schema 一致：
 		// 否则 Scan 到 NULL 会失败，rows.Next 仍返回 true，导致行被静默跳过。
 		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE energy_snapshots(id INTEGER PRIMARY KEY,order_id INTEGER,at TEXT,cumulative_wh INTEGER)`,
-		`CREATE TABLE device_commands(id INTEGER PRIMARY KEY,device_no TEXT,gun_code TEXT,command TEXT,payload TEXT,status TEXT,created_at TEXT,acked_at TEXT)`,
+		`CREATE TABLE device_commands(id INTEGER PRIMARY KEY,device_no TEXT,gun_code TEXT,command TEXT,payload TEXT,trade_no TEXT NOT NULL DEFAULT '',status TEXT,created_at TEXT,acked_at TEXT,expires_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE order_anomalies(id INTEGER PRIMARY KEY,order_id INTEGER,device_no TEXT,reason TEXT,reported_wh INTEGER,booked_wh INTEGER,created_at TEXT)`,
 		`CREATE TABLE stations(id INTEGER PRIMARY KEY,tariff_mode TEXT,price_cents_per_kwh INTEGER,service_fee_cents_per_kwh INTEGER,loss_percent REAL)`,
 		`CREATE TABLE station_tariffs(id INTEGER PRIMARY KEY,station_id INTEGER,period_name TEXT,start_time TEXT,end_time TEXT,price_cents_per_kwh INTEGER,service_fee_cents_per_kwh INTEGER,enabled INTEGER)`,
 	} {
@@ -147,7 +155,7 @@ func TestGatewayE2E(t *testing.T) {
 
 	// 0x13 遥测：累计电量 12.345 kWh = 123450 个 0.0001kWh 单位
 	tel := make([]byte, 60)
-	copy(tel[0:16], noToBCD("3206840000000101202601021200000001", 16))
+	copy(tel[0:16], noToBCD(testFlowNo, 16))
 	copy(tel[16:23], noToBCD("32068400000001", 7))
 	tel[23] = 0x01
 	tel[24] = 0x03
@@ -247,7 +255,7 @@ func TestTransactionUsesMeteredEnergy(t *testing.T) {
 	}
 	// 构造 0x3B：表计总电量=12345 Wh(偏移112)，计损总电量=12962 Wh(偏移116)
 	b := make([]byte, 158)
-	copy(b[0:16], noToBCD("3206840000000101202601021200000001", 16))
+	copy(b[0:16], noToBCD(testFlowNo, 16))
 	copy(b[16:23], noToBCD("32068400000001", 7)) // 桩号在偏移16
 	b[23] = 0x01
 	copy(b[112:116], putLE32(123450)) // 表计总电量 12.345 kWh
@@ -299,9 +307,9 @@ func TestTransactionRejectsForgedEnergy(t *testing.T) {
 		reportFlow string
 		energy     uint32
 	}{
-		{"冒用其它桩号", "32068400000002", "", "3206840000000101202601021200000001", 123450},
-		{"流水号不匹配", "32068400000001", "3206840000000101202601021200000009", "3206840000000101202601021200000001", 123450},
-		{"超大伪造电量", "32068400000001", "", "3206840000000101202601021200000001", 0xFFFFFFFF},
+		{"冒用其它桩号", "32068400000002", "", testFlowNo, 123450},
+		{"流水号不匹配", "32068400000001", "32068400000001012026010212000009", testFlowNo, 123450},
+		{"超大伪造电量", "32068400000001", "", testFlowNo, 0xFFFFFFFF},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -343,28 +351,168 @@ func TestTransactionRejectsForgedEnergy(t *testing.T) {
 // TestAckDeviceCommandUpdatesStatus 回归：ack 语句原先写成
 // `UPDATE ... WHERE ... ORDER BY id DESC LIMIT 1`，SQLite 不支持该语法，
 // 必然报错且错误被吞掉，导致指令永远停在 sent、无法确认也不会重发。
+//
+// 同时回归结果码极性：云快充 V1.6 的 0x33 启机回复里「启动结果」是
+// 0x00 失败 / 0x01 成功（协议 8.4），早期实现按「非 0 即失败」统一处理，
+// 把成功判成失败、把失败判成成功，两个方向都是灾难。
 func TestAckDeviceCommandUpdatesStatus(t *testing.T) {
-	db := deviceTestDB(t)
-	defer db.Close()
-	if _, err := db.Exec(`INSERT INTO device_commands(id,device_no,gun_code,command,payload,status,created_at)
-		VALUES(1,'32068400000001','3206840000000101','START','1','sent',strftime('%Y-%m-%dT%H:%M:%SZ','now'))`); err != nil {
+	cases := []struct {
+		name       string
+		result     byte
+		wantStatus string
+	}{
+		{"启动成功(0x01)", 0x01, "acked"},
+		{"启动失败(0x00)", 0x00, "failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dc, db, _ := newTestPeer(t, "32068400000001")
+			if _, err := db.Exec(`INSERT INTO device_commands(id,device_no,gun_code,command,payload,trade_no,status,created_at)
+				VALUES(1,'32068400000001','3206840000000101','START','1','32068400000001012026010212000001','sent',strftime('%Y-%m-%dT%H:%M:%SZ','now'))`); err != nil {
+				t.Fatal(err)
+			}
+			gw := NewGateway(db)
+			// 0x33 启机回复：流水号16B + 桩号7B(偏移16) + 枪号 + 结果 + 原因
+			body := make([]byte, 26)
+			copy(body[0:16], noToBCD(testFlowNo, 16))
+			copy(body[16:23], noToBCD("32068400000001", 7))
+			body[23] = 0x01
+			body[24] = c.result
+			body[25] = 0x00
+
+			gw.ackDeviceCommand(dc, Frame{Cmd: 0x33, Body: body}, "START")
+
+			var status string
+			_ = db.QueryRow(`SELECT status FROM device_commands WHERE id=1`).Scan(&status)
+			if status != c.wantStatus {
+				t.Fatalf("device_commands status=%q want %q", status, c.wantStatus)
+			}
+		})
+	}
+}
+
+// TestResultPolarityPerFrame 回归：结果码极性逐帧不同，不能用统一的「非 0 即失败」。
+func TestResultPolarityPerFrame(t *testing.T) {
+	if !resultOK(0x33, 0x01) {
+		t.Fatal("0x33 result 0x01 must mean success (protocol 8.4: 0x00 失败 / 0x01 成功)")
+	}
+	if resultOK(0x33, 0x00) {
+		t.Fatal("0x33 result 0x00 must mean failure (protocol 8.4)")
+	}
+	if !resultOK(0x35, 0x01) {
+		t.Fatal("0x35 result 0x01 must mean success")
+	}
+	if !resultOK(0x40, 0x00) {
+		t.Fatal("0x40 result 0x00 must mean success")
+	}
+	if resultOK(0x57, 0x01) {
+		t.Fatal("0x57 result 0x01 must mean failure")
+	}
+}
+
+// TestAckRejectsForeignPile 回归：应答帧必须来自本连接登录的那台桩。
+// 协议没有设备密钥，缺这道校验时任何客户端都能用他人桩号发 0x33，
+// 把该桩该枪正在充电的订单置为 stopped（远程 DoS）。
+func TestAckRejectsForeignPile(t *testing.T) {
+	dc, db, _ := newTestPeer(t, "32068400000001")
+	if _, err := db.Exec(`INSERT INTO device_commands(id,device_no,gun_code,command,payload,trade_no,status,created_at)
+		VALUES(1,'32068400000002','3206840000000201','START','1','32068400000001012026010212000001','sent',strftime('%Y-%m-%dT%H:%M:%SZ','now'))`); err != nil {
 		t.Fatal(err)
 	}
-	gw := NewGateway(db)
-	// 0x33 启机回复：流水号16B + 桩号7B(偏移16) + 枪号 + 结果
-	body := make([]byte, 25)
-	copy(body[16:23], noToBCD("32068400000001", 7))
+	body := make([]byte, 26)
+	copy(body[0:16], noToBCD(testFlowNo, 16))
+	copy(body[16:23], noToBCD("32068400000002", 7))
 	body[23] = 0x01
-	body[24] = 0x00
+	body[24] = 0x00 // 失败
+	body[25] = 0x00
 
-	gw.ackDeviceCommand(Frame{Cmd: 0x33, Body: body}, "START")
+	gw := NewGateway(db)
+	gw.ackDeviceCommand(dc, Frame{Cmd: 0x33, Body: body}, "START")
 
 	var status string
 	_ = db.QueryRow(`SELECT status FROM device_commands WHERE id=1`).Scan(&status)
-	if status != "acked" {
-		t.Fatalf("device_commands status=%q want acked (ack UPDATE failed silently)", status)
+	if status != "sent" {
+		t.Fatalf("ack from a foreign pile must be rejected, status=%q want sent (unchanged)", status)
 	}
-	t.Log("ack state machine OK")
+}
+
+// TestSendCommandRecordsCommandWhenOnline 回归：在线下发的指令也必须落 device_commands。
+// 早期实现只有「写失败」才落库，导致在线路径下所有应答帧都成了空操作 ——
+// 「桩端拒绝启动」永远传不回平台，订单卡在 charging、枪永久锁死。
+func TestSendCommandRecordsCommandWhenOnline(t *testing.T) {
+	dc, db, _ := newTestPeer(t, "32068400000001")
+	if _, err := db.Exec(`INSERT INTO orders(id,gun_id,status,start_at,trade_no)
+		VALUES(1,1,'charging',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'')`); err != nil {
+		t.Fatal(err)
+	}
+	gw := NewGateway(db)
+	gw.mu.Lock()
+	gw.conns["32068400000001"] = dc
+	gw.mu.Unlock()
+
+	gw.SendCommand("32068400000001", "3206840000000101", "START", "1")
+
+	var status, tradeNo string
+	err := db.QueryRow(`SELECT status,trade_no FROM device_commands WHERE device_no='32068400000001' AND command='START'`).Scan(&status, &tradeNo)
+	if err != nil {
+		t.Fatalf("online START was not recorded in device_commands: %v", err)
+	}
+	if status != "sent" {
+		t.Fatalf("device_commands status=%q want sent", status)
+	}
+	if len(tradeNo) != 32 {
+		t.Fatalf("trade_no=%q want a 32-digit BCD flow number", tradeNo)
+	}
+}
+
+// TestTransactionOnSettledOrderIsIdempotent 回归：桩端补送离线账单时，
+// 订单可能已被结算超时流程结掉。此时必须按幂等处理并回 0x00，
+// 让桩端释放本地账单 —— 协议规定 0x01（非法账单）同样终止桩端重传，
+// 回 0x01 会让账单永久滞留桩上、用户被少计费。
+func TestTransactionOnSettledOrderIsIdempotent(t *testing.T) {
+	cases := []struct {
+		name        string
+		bookedWh    int64
+		reportedWh  uint32
+		wantAnomaly int
+	}{
+		{"电量一致", 12345, 123450, 0},
+		{"电量不一致", 10000, 123450, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dc, db, nextReply := newTestPeer(t, "32068400000001")
+			if _, err := db.Exec(`INSERT INTO orders(id,gun_id,status,start_at,trade_no,energy_wh,end_at)
+				VALUES(1,1,'settled',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'',?,strftime('%Y-%m-%dT%H:%M:%SZ','now'))`, c.bookedWh); err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, 158)
+			copy(b[0:16], noToBCD(testFlowNo, 16))
+			copy(b[16:23], noToBCD("32068400000001", 7))
+			b[23] = 0x01
+			copy(b[112:116], putLE32(c.reportedWh))
+
+			gw := NewGateway(db)
+			gw.handleTransaction(dc, Frame{Seq: 1, Cmd: 0x3B, Body: b})
+
+			raw := nextReply()
+			if raw == nil {
+				t.Fatal("no 0x40 reply")
+			}
+			f, err := parseFrame(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.Body) < 17 || f.Body[16] != 0x00 {
+				t.Fatalf("ack result=%v want 0x00 (must let the pile release its local bill)", f.Body)
+			}
+			var anomalies int
+			_ = db.QueryRow(`SELECT count(*) FROM order_anomalies WHERE order_id=1`).Scan(&anomalies)
+			if anomalies != c.wantAnomaly {
+				t.Fatalf("order_anomalies rows=%d want %d", anomalies, c.wantAnomaly)
+			}
+		})
+	}
 }
 
 // TestPlausibleEnergy 回归：伪造电量必须被合理性校验拦下。

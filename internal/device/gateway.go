@@ -161,16 +161,34 @@ func (g *Gateway) handleFrame(dc *devConn, f Frame) {
 	case 0x3B: // 交易记录
 		g.handleTransaction(dc, f)
 	case 0x33: // 远程启动充电命令回复
-		g.ackDeviceCommand(f, "START")
+		g.ackDeviceCommand(dc, f, "START")
 	case 0x35: // 远程停机命令回复
-		g.ackDeviceCommand(f, "STOP")
+		g.ackDeviceCommand(dc, f, "STOP")
 	case 0x57: // 计费模型应答
-		g.ackDeviceCommand(f, "PARAM")
+		g.ackDeviceCommand(dc, f, "PARAM")
 	case 0x91: // 远程重启应答
-		g.ackDeviceCommand(f, "REBOOT")
+		g.ackDeviceCommand(dc, f, "REBOOT")
 	default:
 		// 桩主动上送的 BMS 过程帧（0x15/0x17/0x19/0x1B/0x21/0x23/0x25）无需应答。
+		// 其余未实现的命令字要留下痕迹：现场「桩在线但平台收不到数据」时，
+		// 唯一的线索就是这里的日志。静默忽略会让问题无法定位。
+		g.log.Printf("unhandled uplink cmd=0x%02X from %s (len=%d)", f.Cmd, dc.conn.RemoteAddr(), len(f.Body))
 	}
+}
+
+// boundToPile 校验报文的桩号与本连接登录时绑定的桩号一致。
+//
+// 云快充 V1.6 的登录帧（0x01）只有桩编号、没有设备密钥，登录本身不构成强认证；
+// 但「一条 TCP 连接只能代表一台桩」是协议的隐含约束。若不校验，
+// 任何能连到 35447 的客户端都可以用任意已注册的桩号发帧：
+// 伪造 0x33 应答能把他人正在充电的订单置为 stopped，伪造 0x13/0x3B
+// 还能往他人订单里灌入伪造电量。
+func (g *Gateway) boundToPile(dc *devConn, deviceNo string, cmd byte) bool {
+	if deviceNo == "" || dc.deviceNo == "" || dc.deviceNo != deviceNo {
+		g.log.Printf("frame rejected: pile %q != connection pile %q (cmd=0x%02X)", deviceNo, dc.deviceNo, cmd)
+		return false
+	}
+	return true
 }
 
 // resolvePile 用 14 位 BCD 桩编号查库。兼容历史 16 位桩编号（取其低 14 位）。
@@ -223,6 +241,11 @@ func (g *Gateway) handleHeartbeat(dc *devConn, f Frame) {
 	if err != nil {
 		return
 	}
+	// 连接绑定：心跳必须来自本连接登录的那台桩，否则任何客户端都能
+	// 用别人的桩号把桩刷成 online，污染离线判定。
+	if !g.boundToPile(dc, deviceNo, f.Cmd) {
+		return
+	}
 	_, _ = g.DB.Exec(`UPDATE piles SET status='online',last_seen_at=? WHERE device_no=?`, nowStr(), deviceNo)
 	body := append([]byte(nil), noToBCD(no, 7)...)
 	if len(f.Body) >= 8 {
@@ -236,6 +259,9 @@ func (g *Gateway) handleHeartbeat(dc *devConn, f Frame) {
 
 // handleModelCheck 0x05 -> 0x06。始终告知模型不一致，让桩发起 0x09 拉取最新模型。
 func (g *Gateway) handleModelCheck(dc *devConn, f Frame) {
+	if !g.boundToPile(dc, f.DeviceNo, f.Cmd) {
+		return
+	}
 	body := append([]byte(nil), noToBCD(f.DeviceNo, 7)...)
 	body = append(body, 0x01, 0x00, 0x01) // 模型编号 0100 + 结果 0x01（不一致）
 	g.reply(dc, f, 0x06, body)
@@ -245,6 +271,9 @@ func (g *Gateway) handleModelCheck(dc *devConn, f Frame) {
 func (g *Gateway) handleModelRequest(dc *devConn, f Frame) {
 	deviceNo, err := g.resolvePile(f.DeviceNo)
 	if err != nil {
+		return
+	}
+	if !g.boundToPile(dc, deviceNo, f.Cmd) {
 		return
 	}
 	model, err := g.tariffModel(deviceNo)
@@ -262,6 +291,7 @@ type orderRef struct {
 	GunID    int64
 	EnergyWh int64
 	StartAt  string
+	Status   string
 }
 
 // maxSessionPowerW 单笔充电可接受的最大功率上限（瓦）。
@@ -305,6 +335,11 @@ func parseTime(s string) time.Time {
 	return time.Now()
 }
 
+// settledMatchWindow 是「已结算订单仍可被 0x3B 补送命中」的时间窗口。
+// 协议 5.1 要求桩端在恢复联网后补送离线期间保存的交易记录；这段时间里
+// 订单可能已被结算超时流程置为 settled。窗口取 7 天，覆盖常见的长时间断网。
+const settledMatchWindow = 7 * 24 * time.Hour
+
 // matchOrder 定位 0x13/0x3B 报文对应的在充订单。
 //
 // 交易流水号由平台产生（0x34 启机命令下发），桩端在 0x13/0x3B 中原样回传，
@@ -314,14 +349,25 @@ func parseTime(s string) time.Time {
 //     否则判定为过期/伪造交易，拒绝；
 //   - 平台未下发流水号（桩端自行启动，例如卡鉴权）时，才退化为「该枪上唯一一笔在充订单」；
 //   - 该枪存在多笔在充订单且无法用流水号唯一命中时，直接拒绝，避免张冠李戴。
-func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int) (orderRef, error) {
+//
+// allowSettled 为真时额外匹配近期已结算的订单：协议要求桩端补送离线账单，
+// 此时订单往往已被结算超时流程结掉，若匹配不到就回 0x01（非法账单），
+// 而协议规定该结果会终止桩端重传 —— 账单永久滞留桩上，用户被少计费。
+func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int, allowSettled bool) (orderRef, error) {
 	var gunID int64
 	if err := g.DB.QueryRow(`SELECT g.id FROM guns g JOIN piles p ON p.id=g.pile_id
 		WHERE p.device_no=? AND g.gun_no=?`, deviceNo, gunNo).Scan(&gunID); err != nil {
 		return orderRef{}, err
 	}
-	rows, err := g.DB.Query(`SELECT id,gun_id,energy_wh,start_at,trade_no FROM orders
-		WHERE gun_id=? AND status IN ('charging','pending_settle') ORDER BY id DESC LIMIT 5`, gunID)
+	where := `status IN ('charging','pending_settle')`
+	args := []any{}
+	if allowSettled {
+		where = `(status IN ('charging','pending_settle') OR (status='settled' AND end_at<>'' AND end_at>=?))`
+		args = append(args, time.Now().Add(-settledMatchWindow).Format(time.RFC3339))
+	}
+	args = append(args, gunID)
+	rows, err := g.DB.Query(`SELECT id,gun_id,energy_wh,start_at,trade_no,status FROM orders
+		WHERE `+where+` AND gun_id=? ORDER BY id DESC LIMIT 5`, args...)
 	if err != nil {
 		return orderRef{}, err
 	}
@@ -331,20 +377,35 @@ func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int) (orderRef, error)
 	for rows.Next() {
 		var r orderRef
 		var tradeNo string
-		if rows.Scan(&r.ID, &r.GunID, &r.EnergyWh, &r.StartAt, &tradeNo) == nil {
+		if rows.Scan(&r.ID, &r.GunID, &r.EnergyWh, &r.StartAt, &tradeNo, &r.Status) == nil {
 			list = append(list, r)
 			tradeNos = append(tradeNos, tradeNo)
 		}
 	}
+	if err = rows.Err(); err != nil {
+		return orderRef{}, err
+	}
 	if len(list) == 0 {
 		return orderRef{}, errors.New("no active order for gun")
 	}
-	// 有多笔在充订单时，只接受流水号唯一命中的那一笔。
+	// 有多笔候选订单时，只接受流水号唯一命中的那一笔。
+	// 在充订单优先于已结算订单：同一笔交易若既命中在充单又命中已结算单，
+	// 说明是同一笔的重复上报，应更新在充单。
 	if len(list) > 1 {
+		var settledHit *orderRef
 		for i, r := range list {
 			if tradeNos[i] != "" && flow != "" && tradeNos[i] == flow {
-				return r, nil
+				if r.Status != "settled" {
+					return r, nil
+				}
+				if settledHit == nil {
+					hit := r
+					settledHit = &hit
+				}
 			}
+		}
+		if settledHit != nil {
+			return *settledHit, nil
 		}
 		return orderRef{}, errors.New("multiple active orders and flow number did not match")
 	}
@@ -385,10 +446,13 @@ func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 	}
 	gunNo := byteFromBCD(b[23])
 	if gunNo <= 0 {
-		gunNo = 1
+		// 枪号非法（0 或非法 BCD）。这里必须拒收而不是改写成 1 号枪 ——
+		// 改写会把本枪的电量记到 1 号枪的订单上，造成张冠李戴的计费错误。
+		g.log.Printf("telemetry rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[23])
+		return
 	}
 	flow := bcdToNo(b[0:16])
-	order, err := g.matchOrder(flow, deviceNo, gunNo)
+	order, err := g.matchOrder(flow, deviceNo, gunNo, false)
 	if err != nil {
 		g.log.Printf("telemetry rejected: no matching order (pile=%s gun=%d flow=%q): %v", deviceNo, gunNo, flow, err)
 		return
@@ -424,9 +488,13 @@ func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 // 计损总电量在 116..120。协议要求平台用「表计电量」更新 energy_wh，
 // 损耗由平台按场站 loss_percent 统一叠加，桩端计损值不得重复计入。
 //
-// 0x40 应答体 = 交易流水号(16B) + 确认结果(1B)，0x00 成功 / 0x01 非法账单。
-// 协议 8.7：桩端收到「结算成功」即删除本地账单。因此必须先完成业务校验再应答，
-// 校验不通过一律回 0x01，避免「桩端删了账单、平台没记录」造成账单永久丢失。
+// 0x40 应答体 = 交易流水号(16B) + 确认结果(1B)，0x00 上传成功 / 0x01 非法账单。
+//
+// 协议 8.7 的真实语义：0x40 只是「平台收到报文」的传输层确认，不代表结算成功；
+// 桩端未收到 0x40 时每 30 秒重试、最多 3 次；收到 0x01（非法账单）同样终止重传。
+// 因此平台必须先完成业务校验、且落库成功，才回 0x00；
+// 校验不过或落库失败一律回 0x01，宁可让账单留在桩上等待补送，
+// 也不能「回成功但平台没记录」——那会让这笔充电凭空消失。
 func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 	b := f.Body
 	if len(b) < 158 {
@@ -450,8 +518,15 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		return
 	}
 	gunNo := byteFromBCD(b[23])
+	if gunNo <= 0 {
+		g.log.Printf("transaction rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[23])
+		ack(0x01)
+		return
+	}
 	flow := bcdToNo(b[0:16])
-	order, err := g.matchOrder(flow, deviceNo, gunNo)
+	// allowSettled=true：桩端恢复联网后会补送离线期间保存的交易记录（协议 5.1），
+	// 此时订单往往已被结算超时流程结掉，必须能匹配上，否则账单永久滞留。
+	order, err := g.matchOrder(flow, deviceNo, gunNo, true)
 	if err != nil {
 		g.log.Printf("transaction rejected: no matching order (pile=%s gun=%d flow=%q): %v", deviceNo, gunNo, flow, err)
 		ack(0x01)
@@ -464,9 +539,64 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		return
 	}
 	at := nowStr()
-	_, _ = g.DB.Exec(`UPDATE orders SET energy_wh=?,end_at=?,status='pending_settle' WHERE id=?`, energyWh, at, order.ID)
-	// 交易记录同样是电量快照，写入以保证最后一段按分时费率计费。
-	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, order.ID, at, energyWh)
+
+	// 已结算订单的重复/补送报文：按幂等处理。
+	// 协议规定 0x40 结果 0x01 也会终止桩端重传，所以这里无论如何都要回 0x00
+	// 让桩端释放本地账单；电量与账面不一致的，落异常表等待人工对账。
+	if order.Status == "settled" {
+		if order.EnergyWh == energyWh {
+			g.log.Printf("transaction duplicate: order=%d already settled with same energy=%dWh", order.ID, energyWh)
+		} else {
+			g.log.Printf("ANOMALY: settled order=%d energy mismatch booked=%dWh reported=%dWh pile=%s gun=%d",
+				order.ID, order.EnergyWh, energyWh, deviceNo, gunNo)
+			g.recordAnomaly(order.ID, deviceNo, "settled_order_energy_mismatch", energyWh, order.EnergyWh)
+		}
+		ack(0x00)
+		return
+	}
+
+	// 落库与回执必须原子：更新订单电量、写入电量快照，两条写同事务提交，
+	// 提交成功后才回 0x40「上传成功」。早期实现两条 Exec 各自自动提交、
+	// 错误被丢弃且无条件回成功 —— 桩端收到成功即删除本地账单，
+	// 平台这边却没有记录，这笔充电凭空消失且无人发现。
+	tx, err := g.DB.Begin()
+	if err != nil {
+		g.log.Printf("transaction rejected: begin tx for order %d: %v", order.ID, err)
+		ack(0x01)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`UPDATE orders SET energy_wh=?,end_at=?,status='pending_settle' WHERE id=?`, energyWh, at, order.ID); err != nil {
+		g.log.Printf("transaction rejected: update order %d: %v", order.ID, err)
+		ack(0x01)
+		return
+	}
+	if _, err = tx.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, order.ID, at, energyWh); err != nil {
+		g.log.Printf("transaction rejected: snapshot order %d: %v", order.ID, err)
+		ack(0x01)
+		return
+	}
+	// 收口枪状态与预约单。
+	//
+	// 早期实现只更新了订单，枪一直停在「充电中」。而业务侧的 gunBusy 是按
+	// 「该枪有 charging 订单」判忙的 —— 订单已结束、枪却永远显示占用，
+	// 这把枪再也预约不了、也启动不了（停止接口也因为找不到 charging 订单而 404）。
+	// 必须与订单更新同事务：订单结束与枪释放要么都成功，要么都不做。
+	if _, err = tx.Exec(`UPDATE guns SET status='idle' WHERE id=?`, order.GunID); err != nil {
+		g.log.Printf("transaction rejected: release gun %d for order %d: %v", order.GunID, order.ID, err)
+		ack(0x01)
+		return
+	}
+	if _, err = tx.Exec(`UPDATE reservations SET status='completed',closed_at=? WHERE gun_id=? AND status='active'`, at, order.GunID); err != nil {
+		g.log.Printf("transaction rejected: close reservation for gun %d: %v", order.GunID, err)
+		ack(0x01)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		g.log.Printf("transaction rejected: commit order %d: %v", order.ID, err)
+		ack(0x01)
+		return
+	}
 	ack(0x00)
 	// 桩端上报的消费金额、交易标识、停止原因早期全部丢弃，
 	// 现场出现「桩屏金额与平台账单不一致」时没有任何可比对的数据。
@@ -477,6 +607,16 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 	g.log.Printf("transaction accepted: order=%d pile=%s gun=%d energy=%dWh "+
 		"pileAmount=%d(0.0001元) tradeFlag=0x%02X stopReason=0x%02X",
 		order.ID, deviceNo, gunNo, energyWh, pileAmount, tradeFlag, stopReason)
+}
+
+// recordAnomaly 记录「平台账面与桩端上报不一致」的异常，供人工对账。
+// 早期这类差异只写 stdout，容器重启或日志轮转后即丢失，
+// 现场最常见的「桩屏 35.00 元、平台账单 33.20 元」没有任何可比对的数据。
+func (g *Gateway) recordAnomaly(orderID int64, deviceNo, reason string, reportedWh, bookedWh int64) {
+	if _, err := g.DB.Exec(`INSERT INTO order_anomalies(order_id,device_no,reason,reported_wh,booked_wh,created_at)
+		VALUES(?,?,?,?,?,?)`, orderID, deviceNo, reason, reportedWh, bookedWh, nowStr()); err != nil {
+		g.log.Printf("record anomaly for order %d failed: %v", orderID, err)
+	}
 }
 
 // commandResult 解析应答帧里的「结果码 + 原因码」。
@@ -511,7 +651,38 @@ func commandResult(cmd byte, body []byte) (result byte, reason byte, ok bool) {
 	return result, reason, true
 }
 
-func (g *Gateway) ackDeviceCommand(f Frame, command string) {
+// resultOK 判断应答帧里的结果码是否表示「桩端执行成功」。
+//
+// 云快充 V1.6 的结果码极性逐帧不同，不能用统一的「非 0 即失败」：
+//
+//	0x33 远程启机回复 / 0x35 远程停机回复（协议 8.4 / 8.6）：
+//	  启动结果 BCD 1B —— 0x00 失败 / 0x01 成功
+//	  失败原因 BIN 1B —— 0x00 无 / 0x01 编号不匹配 / 0x02 枪已在充电 /
+//	                       0x03 设备故障 / 0x04 设备离线 / 0x05 未插枪
+//	0x02 登录应答 / 0x40 交易记录确认 / 0x57 计费模型应答 / 0x91 重启应答：
+//	  0x00 成功
+//
+// 早期实现统一按「非 0 即失败」处理，对 0x33/0x35 恰好判反，后果是双向的：
+//   - 启动成功(0x01) 被判失败 → 离线补发路径误杀正在充电的订单，电量永不入账；
+//   - 启动失败(0x00) 被判成功 → 订单永远停在 charging，枪永久占用，余额长期挂起。
+func resultOK(cmd byte, result byte) bool {
+	switch cmd {
+	case 0x33, 0x35:
+		return result == 0x01
+	default:
+		return result == 0x00
+	}
+}
+
+// replyFlow 从应答帧里取出交易流水号。0x33 带流水号，其余应答帧不带。
+func replyFlow(cmd byte, body []byte) string {
+	if cmd != 0x33 || len(body) < 16 {
+		return ""
+	}
+	return bcdToNo(body[:16])
+}
+
+func (g *Gateway) ackDeviceCommand(dc *devConn, f Frame, command string) {
 	// 0x33 启机回复的消息体 = 流水号(16B) + 桩号(7B, 偏移16) + 枪号 + 结果 + 原因。
 	// 其他应答（0x35/0x57/0x91）桩号在帧首。取错会让 START 指令永不确认、反复补发。
 	deviceNo := f.DeviceNo
@@ -521,39 +692,65 @@ func (g *Gateway) ackDeviceCommand(f Frame, command string) {
 	if deviceNo == "" {
 		return
 	}
-	// 结果码非 0 表示桩端执行失败，指令不能标记为已确认 ——
-	// 否则平台以为成功了，实际订单永远停在 charging。
+	// 连接绑定：应答必须来自本连接登录的那台桩。
+	// 协议无设备密钥，若缺这道校验，任何能连到 35447 的客户端都能用他人桩号
+	// 发一帧 0x33，把该桩该枪正在充电的订单置为 stopped（远程 DoS），
+	// 受害用户随后上报的电量会被全部拒收，电量与钱一起消失。
+	if !g.boundToPile(dc, deviceNo, f.Cmd) {
+		return
+	}
+	// 结果码极性逐帧不同，见 resultOK。
 	status := "acked"
 	result, reason, hasResult := commandResult(f.Cmd, f.Body)
-	if hasResult && result != 0x00 {
+	if hasResult && !resultOK(f.Cmd, result) {
 		status = "failed"
 	}
 	// 注意：SQLite 的 UPDATE 不支持「ORDER BY ... LIMIT」直接跟在 WHERE 之后
 	// （modernc/sqlite 未启用 UPDATE_DELETE_LIMIT 扩展），直接写会报语法错误，
 	// 而错误一旦被吞掉，指令就会永远停在 sent 状态、无法确认也不会重发。
 	// 这里用子查询选出目标 id，再按主键更新。
-	res, err := g.DB.Exec(`UPDATE device_commands SET status=?,acked_at=? WHERE id=(
-			SELECT id FROM device_commands WHERE device_no=? AND command=? AND status IN ('pending','sent')
-			ORDER BY id DESC LIMIT 1)`,
-		status, nowStr(), deviceNo, strings.ToUpper(command))
-	if err != nil {
+	//
+	// 0x33 带交易流水号，用它精确匹配对应的那条 START；
+	// 否则同一桩同一枪有两笔启机时，迟到的旧应答会把新指令误标成已确认，
+	// 旧指令则永远停在 sent 既不重发也不超时。
+	flow := replyFlow(f.Cmd, f.Body)
+	cond := `device_no=? AND command=? AND status IN ('pending','sent')`
+	args := []any{deviceNo, strings.ToUpper(command)}
+	if flow != "" {
+		// 优先精确匹配 trade_no；兼容升级前遗留的 trade_no 为空的指令记录。
+		cond += ` AND (trade_no=? OR trade_no='')`
+		args = append(args, flow)
+	}
+	// 注意：SQLite 的 UPDATE 不支持「ORDER BY ... LIMIT」直接跟在 WHERE 之后
+	// （modernc/sqlite 未启用 UPDATE_DELETE_LIMIT 扩展），直接写会报语法错误，
+	// 而错误一旦被吞掉，指令就会永远停在 sent 状态、无法确认也不会重发。
+	// 这里分两步：先选出目标 id，再按主键更新。
+	var cmdID int64
+	q := `SELECT id FROM device_commands WHERE ` + cond +
+		` ORDER BY (CASE WHEN trade_no=? THEN 0 ELSE 1 END), id DESC LIMIT 1`
+	if err := g.DB.QueryRow(q, append(args, flow)...).Scan(&cmdID); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			g.log.Printf("ack %s for %s lookup failed: %v", command, deviceNo, err)
+		}
+		return
+	}
+	if _, err := g.DB.Exec(`UPDATE device_commands SET status=?,acked_at=? WHERE id=?`, status, nowStr(), cmdID); err != nil {
 		g.log.Printf("ack %s for %s failed: %v", command, deviceNo, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		if status == "failed" {
-			g.log.Printf("command %s FAILED by pile %s (result=0x%02X reason=0x%02X)", command, deviceNo, result, reason)
-			g.failStartedOrder(f, deviceNo)
-		} else {
-			g.log.Printf("command %s acked by pile %s", command, deviceNo)
-		}
+	if status == "failed" {
+		g.log.Printf("command %s FAILED by pile %s (result=0x%02X reason=0x%02X)", command, deviceNo, result, reason)
+		g.failStartedOrder(f, deviceNo)
+	} else {
+		g.log.Printf("command %s acked by pile %s", command, deviceNo)
 	}
 }
 
 // failStartedOrder 处理桩端「启机失败」：把平台已建但实际未开始充电的订单关闭，
 // 枪状态回置为空闲。否则订单永远停在 charging，用户余额被挂起却无电可充。
 func (g *Gateway) failStartedOrder(f Frame, deviceNo string) {
-	if f.Cmd != 0x33 || len(f.Body) < 24 {
+	// 结果码位于偏移 24，需要至少 25 字节。
+	if f.Cmd != 0x33 || len(f.Body) < 25 {
 		return
 	}
 	flow := bcdToNo(f.Body[:16])
@@ -721,6 +918,31 @@ func commandByte(command string) byte {
 
 // SendCommand 向在线设备下发标准指令；离线时落库等待上线后补发。
 // payload 为订单号（START/STOP 时用于生成交易流水号）。
+//
+// 指令必须「先落库、再下发」：
+// 应答帧靠 device_commands 表关联到具体指令（0x33 还按交易流水号精确匹配）。
+// 早期实现在线下发成功就直接 return、不落库，结果是所有应答帧都成了空操作 ——
+// 「桩端拒绝启动」永远传不回平台，订单永远停在 charging、枪永久锁死、
+// 用户余额长期挂起，而文档里描述的「启机失败时订单置 stopped」从未真正发生。
+// commandTTL 返回指令的有效期。
+//
+// 桩不在线时指令会落库等它上线后补发。若不设有效期，几小时后恢复联网的桩
+// 会执行用户早已离开车位时下的「启动」指令 —— 凭空开充并扣费。
+// 各指令的有效期按「还合不合理」来定：
+//   - START：用户正站在车位旁等充电，10 分钟内没送达就没意义了；
+//   - STOP：断电/离线后需要桩恢复联网时补停，2 小时；
+//   - 其它（计费模型下发、重启等）：1 小时。
+func commandTTL(command string) time.Duration {
+	switch strings.ToUpper(command) {
+	case "START":
+		return 10 * time.Minute
+	case "STOP":
+		return 2 * time.Hour
+	default:
+		return time.Hour
+	}
+}
+
 func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 	if deviceNo == "" {
 		return false
@@ -738,8 +960,22 @@ func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 		g.log.Printf("build command %s: %v", command, err)
 		return false
 	}
+	// 交易流水号（仅 START 携带）：写进指令记录，供 0x33 应答精确匹配到本条指令。
+	tradeNo := ""
+	if strings.ToUpper(command) == "START" && len(body) >= 16 {
+		tradeNo = bcdToNo(body[:16])
+	}
+	res, err := g.DB.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,trade_no,status,created_at,expires_at)
+		VALUES(?,?,?,?,?,?,?,?)`, deviceNo, gunCode, strings.ToUpper(command), payload, tradeNo, "pending", nowStr(),
+		time.Now().Add(commandTTL(command)).Format(time.RFC3339))
+	if err != nil {
+		g.log.Printf("record command %s for %s failed: %v", command, deviceNo, err)
+		return false
+	}
+	cmdID, _ := res.LastInsertId()
 	if conn != nil {
 		if err = conn.write(commandByte(command), seq, body); err == nil {
+			_, _ = g.DB.Exec(`UPDATE device_commands SET status='sent',acked_at=? WHERE id=?`, nowStr(), cmdID)
 			return true
 		}
 		g.log.Printf("send %s to %s failed: %v", command, deviceNo, err)
@@ -748,9 +984,8 @@ func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 			delete(g.conns, deviceNo)
 		}
 		g.mu.Unlock()
+		// 指令已落库且状态仍是 pending，桩端下次登录时由 flushPending 补发。
 	}
-	_, _ = g.DB.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,status,created_at)
-		VALUES(?,?,?,?,?,?)`, deviceNo, gunCode, strings.ToUpper(command), payload, "pending", nowStr())
 	return false
 }
 
@@ -790,6 +1025,16 @@ func (g *Gateway) commandBody(deviceNo, gunCode, command, payload string, seq ui
 }
 
 func (g *Gateway) flushPending(deviceNo string) {
+	// 先把过期指令标记为 expired，不再补发。
+	// 早期实现里 pending 指令永久有效：用户早已离开车位时下的启机指令，
+	// 会在桩几小时后恢复联网时被执行，凭空开充并扣费。
+	expired, err := g.DB.Exec(`UPDATE device_commands SET status='expired'
+		WHERE device_no=? AND status='pending' AND expires_at<>'' AND expires_at<?`, deviceNo, nowStr())
+	if err == nil {
+		if n, _ := expired.RowsAffected(); n > 0 {
+			g.log.Printf("dropped %d expired command(s) for %s (not delivered in time)", n, deviceNo)
+		}
+	}
 	rows, err := g.DB.Query(`SELECT id,gun_code,command,payload FROM device_commands WHERE device_no=? AND status='pending' ORDER BY id`, deviceNo)
 	if err != nil {
 		return
@@ -818,11 +1063,15 @@ func (g *Gateway) flushPending(deviceNo string) {
 		if err != nil {
 			continue
 		}
+		tradeNo := ""
+		if strings.ToUpper(c.name) == "START" && len(body) >= 16 {
+			tradeNo = bcdToNo(body[:16])
+		}
 		if err = conn.write(commandByte(c.name), seq, body); err != nil {
 			g.log.Printf("flush %s to %s failed: %v", c.name, deviceNo, err)
 			return
 		}
-		_, _ = g.DB.Exec(`UPDATE device_commands SET status='sent',acked_at=? WHERE id=?`, nowStr(), c.id)
+		_, _ = g.DB.Exec(`UPDATE device_commands SET status='sent',acked_at=?,trade_no=? WHERE id=?`, nowStr(), tradeNo, c.id)
 	}
 }
 
