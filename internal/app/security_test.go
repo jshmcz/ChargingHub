@@ -28,7 +28,7 @@ func newSecurityTestDB(t *testing.T) *sql.DB {
 			method TEXT NOT NULL DEFAULT '', voucher_no TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '',
 			operator_id INTEGER NOT NULL DEFAULT 0, biz_no TEXT NOT NULL, created_at TEXT NOT NULL,
 			UNIQUE(tenant_id, biz_no))`,
-		`CREATE TABLE stations(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, address TEXT, area_code TEXT, area_name TEXT, default_start_time TEXT, start_threshold_cents INTEGER, stop_threshold_cents INTEGER, warn_threshold_cents INTEGER, settlement_timeout_hours INTEGER, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, loss_percent REAL, tariff_mode TEXT, status TEXT, created_at TEXT)`,
+		`CREATE TABLE stations(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, address TEXT, area_code TEXT, area_name TEXT, default_start_time TEXT, start_threshold_cents INTEGER, stop_threshold_cents INTEGER, warn_threshold_cents INTEGER, settlement_timeout_hours INTEGER, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, loss_percent REAL, tariff_mode TEXT, pre_auth_cents INTEGER NOT NULL DEFAULT 0, max_overdraft_cents INTEGER NOT NULL DEFAULT 0, status TEXT, created_at TEXT)`,
 		`CREATE TABLE station_tariffs(id INTEGER PRIMARY KEY, station_id INTEGER, period_name TEXT, start_time TEXT, end_time TEXT, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, enabled INTEGER, created_at TEXT)`,
 	} {
 		if _, err = db.Exec(ddl); err != nil {

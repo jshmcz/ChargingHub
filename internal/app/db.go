@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS wallets (
   tenant_id INTEGER NOT NULL,
   tenant_user_id INTEGER NOT NULL,
   balance_cents INTEGER NOT NULL DEFAULT 0,
+  -- frozen_cents：已被「启动充电」预扣冻结的金额。
+  -- 可用余额 = balance_cents - frozen_cents。
+  -- 冻结期间这笔钱既不能再用于别的预扣，也不能被退款带走；
+  -- 结算时按实际消费冲销，多余部分解冻。
+  frozen_cents INTEGER NOT NULL DEFAULT 0,
+  -- credit_limit_cents：本租户允许的最大透支额度（分）。
+  -- 0 表示沿用全局默认 settleOverdraftLimitCents。
+  credit_limit_cents INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   updated_at TEXT NOT NULL,
   UNIQUE(tenant_id, tenant_user_id)
@@ -84,6 +92,11 @@ CREATE TABLE IF NOT EXISTS stations (
   service_fee_cents_per_kwh INTEGER NOT NULL DEFAULT 0,
   loss_percent REAL NOT NULL DEFAULT 0,
   tariff_mode TEXT NOT NULL DEFAULT 'flat',
+  -- pre_auth_cents：启动充电时从钱包预扣（冻结）的金额（分）。
+  -- 0 表示本场站不预扣，保持原有行为。
+  pre_auth_cents INTEGER NOT NULL DEFAULT 0,
+  -- max_overdraft_cents：本场站允许的最大透支额度（分），0 表示沿用全局默认。
+  max_overdraft_cents INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL
 );
@@ -161,6 +174,10 @@ CREATE TABLE IF NOT EXISTS orders (
   service_fee_cents INTEGER NOT NULL DEFAULT 0,
   tariff_detail TEXT NOT NULL DEFAULT '',
   trade_no TEXT NOT NULL DEFAULT '',
+  -- pre_auth_cents：本单启动时预扣冻结的金额（分）。
+  pre_auth_cents INTEGER NOT NULL DEFAULT 0,
+  -- pre_auth_released：预扣是否已冲销（结算或作废时置 1），保证不会重复解冻。
+  pre_auth_released INTEGER NOT NULL DEFAULT 0,
   last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
@@ -300,6 +317,13 @@ func migrateColumns(db *sql.DB) error {
 		{"orders", "tariff_detail", "TEXT NOT NULL DEFAULT ''"},
 		{"orders", "trade_no", "TEXT NOT NULL DEFAULT ''"},
 		{"reservations", "postpone_count", "INTEGER NOT NULL DEFAULT 0"},
+		// 余额预扣/冻结
+		{"wallets", "frozen_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"wallets", "credit_limit_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "pre_auth_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "max_overdraft_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "pre_auth_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "pre_auth_released", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)
@@ -389,25 +413,31 @@ func migratePileStatusSemantics(db *sql.DB) error {
 
 // migrateLedgerBizNoUnique 把 wallet_ledgers 的 biz_no 唯一约束从全局改为租户内。
 // 做法：建新表 → 拷贝数据 → 换名。SQLite 的 ALTER TABLE 不支持改约束，只能重建。
+//
+// 检测方式必须是 pragma_index_list 读真实索引，而不是扫描 sqlite_master.sql：
+// 历史 schema 用的是表级内联约束 `biz_no TEXT NOT NULL UNIQUE`，SQLite 把它实现成
+// 自动索引 sqlite_autoindex_wallet_ledgers_1，而自动索引的 sqlite_master.sql 为 NULL。
+// 早期实现用 `AND sql IS NOT NULL` 过滤索引定义文本，恰好把唯一能证明「全局唯一」的
+// 那一行过滤掉了 —— 检测永远返回「无需迁移」，真实旧库上的全局唯一约束从未被移除，
+// 跨租户撞号依然会直接失败，上一轮「biz_no 租户化」的修复在生产库上从未生效。
 func migrateLedgerBizNoUnique(db *sql.DB) error {
-	// 检查现有索引：若是全局唯一（仅 biz_no 一列）则需要重建。
-	var idxSQL string
-	row := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='wallet_ledgers' AND sql IS NOT NULL`)
-	for {
-		var s string
-		if err := row.Scan(&s); err != nil {
-			break
-		}
-		idxSQL += s + "\n"
+	global, err := ledgerHasGlobalBizNoUnique(db)
+	if err != nil {
+		return err
 	}
-	// 全局唯一索引的典型形态：UNIQUE ON wallet_ledgers(biz_no) 或 CREATE UNIQUE INDEX ... (biz_no)
-	globalUnique := strings.Contains(idxSQL, "wallet_ledgers(biz_no)") &&
-		!strings.Contains(idxSQL, "wallet_ledgers(tenant_id, biz_no)") &&
-		!strings.Contains(idxSQL, "wallet_ledgers(biz_no, tenant_id)")
-	if !globalUnique {
+	if !global {
 		return nil
 	}
-	// 确认业务上不存在同租户内重复（理论上不会，重复会先触发全局唯一约束）
+	// 重建前先确认同租户内没有重复 biz_no。
+	// 全局唯一下同租户内不可能重复，但历史数据可能被人工改过；
+	// 若有重复，INSERT ... SELECT 会撞新表的唯一约束，让 OpenDB 直接失败、服务起不来。
+	dup, err := duplicateLedgerBizNo(db)
+	if err != nil {
+		return err
+	}
+	if dup != "" {
+		return fmt.Errorf("迁移 wallet_ledgers 唯一约束失败：租户内存在重复 biz_no %q，请先人工清理", dup)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -441,7 +471,78 @@ func migrateLedgerBizNoUnique(db *sql.DB) error {
 			return fmt.Errorf("迁移 wallet_ledgers 唯一约束失败: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	// 迁移后自检：全局唯一必须已经消失，否则这次迁移等于没做。
+	still, err := ledgerHasGlobalBizNoUnique(db)
+	if err != nil {
+		return err
+	}
+	if still {
+		return fmt.Errorf("迁移 wallet_ledgers 唯一约束后，全局唯一索引仍然存在")
+	}
+	return nil
+}
+
+// ledgerHasGlobalBizNoUnique 判断 wallet_ledgers 上是否存在「只覆盖 biz_no 一列」的唯一索引。
+// 自动索引（origin='u'，来自表级 UNIQUE 约束）同样会被识别出来。
+func ledgerHasGlobalBizNoUnique(db *sql.DB) (bool, error) {
+	rows, err := db.Query(`SELECT il.name, il."unique", ii.name, ii.seqno
+		FROM pragma_index_list('wallet_ledgers') il
+		LEFT JOIN pragma_index_info(il.name) ii`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	type indexInfo struct {
+		unique bool
+		cols   []string
+	}
+	byName := map[string]*indexInfo{}
+	var order []string
+	for rows.Next() {
+		var name string
+		var isUnique, seqno int
+		var col sql.NullString
+		if err = rows.Scan(&name, &isUnique, &col, &seqno); err != nil {
+			return false, err
+		}
+		it, ok := byName[name]
+		if !ok {
+			it = &indexInfo{unique: isUnique == 1}
+			byName[name] = it
+			order = append(order, name)
+		}
+		if col.Valid {
+			it.cols = append(it.cols, col.String)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return false, err
+	}
+	for _, name := range order {
+		it := byName[name]
+		if it.unique && len(it.cols) == 1 && it.cols[0] == "biz_no" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// duplicateLedgerBizNo 返回首个「同租户内重复」的 biz_no（形如 "租户ID/单号"），没有则返回空串。
+func duplicateLedgerBizNo(db *sql.DB) (string, error) {
+	row := db.QueryRow(`SELECT CAST(tenant_id AS TEXT)||'/'||biz_no FROM wallet_ledgers
+		GROUP BY tenant_id, biz_no HAVING COUNT(*)>1 LIMIT 1`)
+	var s string
+	err := row.Scan(&s)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return s, nil
 }
 
 func columnExists(db *sql.DB, table, col string) (bool, error) {

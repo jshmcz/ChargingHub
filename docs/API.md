@@ -63,7 +63,9 @@
 
 - `GET /api/stations?keyword=`；keyword 按场站名称、地址、地区、所属租户名模糊过滤（权限范围不变）。
 - `GET|POST /api/stations`；POST body：
-  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",periods:[]}`
+  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",preAuthCents:0,maxOverdraftCents:0,periods:[]}`
+  - `preAuthCents`：**启动预扣（冻结）金额**，单位分，默认 0（不预扣）。启动充电时从用户钱包冻结这笔钱，可用余额随之下降；结算时按实际消费冲销、多余部分解冻。设为 0 表示保持旧行为（不做预扣）。
+  - `maxOverdraftCents`：**本场站允许的最大透支额度**，单位分，默认 0 表示沿用系统默认（20000 分 = 200 元）。优先级：钱包自定义额度 > 场站配置 > 系统默认。
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
   - 资费：`tariffMode` 为 `flat`（单一电价）或 `tou`（分时电价）；`priceCentsPerKwh` 为电费单价、`serviceFeeCentsPerKwh` 为服务费单价，单位均为**分/度**整数。
   - 损耗：`lossPercent` 为百分比（0–100，可一位小数，默认 0）。**计费电量 = 表计电量 × (1 + lossPercent/100)**，四舍五入到 Wh；电费与服务费均按计费电量计算。
@@ -84,11 +86,12 @@
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
-- `GET /api/wallets?keyword=` → 钱包列表（含 `balanceCents`、`name`、`phone`、`tenantName`）。keyword 按用户姓名或手机号模糊过滤（兼容 `userId` 精确过滤）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
+- `GET /api/wallets?keyword=` → 钱包列表（含 `balanceCents`、`frozenCents`（预扣冻结）、`availableCents`（可用余额 = 余额 - 冻结）、`name`、`phone`、`tenantName`）。keyword 按用户姓名或手机号模糊过滤（兼容 `userId` 精确过滤）。超管看全部租户，租户员工看本租户；`user` 角色即使放宽路由也只看自己。
 - `GET /api/ledgers?keyword=` → 流水列表，范围与过滤同上；返回 `kind`/`type`（充值 recharge、退款 refund、充电消费 consume/settle）、`bizNo`、`name`、`phone`，以及经办人 `operatorId`/`operatorName`/`operatorPhone`（充值/退款时记录操作的管理员；充电消费为系统自动、无经办人）。
 - `POST /api/wallet/recharge` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（仅 `super`/`tenant_admin`，目标用户必须是对应租户的 `user` 角色）
 - `POST /api/wallet/refund` body `{userId,amountCents,method,voucherNo,remark,tenantId?}`（同上）
-  - 校验：余额足够；该用户在该租户下无 `charging`/`pending_settle` 订单；无 `pending`/`active` 预约单。已结算历史订单不拦截。
+  - 校验：余额足够；该用户在该租户下无 `charging`/`pending_settle` 订单；无 `pending`/`active` 预约单；**钱包没有预扣冻结金额**。已结算历史订单不拦截。
+  - 客户端传入的 `bizNo` 只作幂等票据，服务端会加 `类型:租户ID:` 前缀后落库（充值 `recharge` / 退款 `refund`），因此客户端无法占用服务端结算用的 `CS+订单号` 命名空间。单号只允许 `[A-Za-z0-9_-]`，最长 64 位。
 
 预约与订单：
 
@@ -113,12 +116,12 @@
 
 - `GET /api/stations` → 本租户场站（含枪状态、`tariffMode`、`priceCentsPerKwh`、`serviceFeeCentsPerKwh`、`lossPercent`；分时模式额外返回当前时段 `currentPriceCentsPerKwh`/`currentServiceFeeCentsPerKwh`/`currentPeriodName`）
 - `GET /api/stations/{id}/tariffs` → 场站资费（含损耗率；分时模式返回各时段单价及当前时段价格）
-- `GET /api/my/wallet`（当前租户），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`、`name`、`phone`），`GET /api/my/ledgers`（当前租户，含 `name`/`phone` 与经办人 `operatorName`/`operatorPhone`）
+- `GET /api/my/wallet`（当前租户，返回 `balanceCents`/`frozenCents`/`availableCents`），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`、`name`、`phone`、`frozenCents`、`availableCents`），`GET /api/my/ledgers`（当前租户，含 `name`/`phone` 与经办人 `operatorName`/`operatorPhone`）
 - `GET /api/my/orders`，`GET /api/my/reservations`（与 `/api/orders`、`/api/reservations` 等价，自动按当前用户过滤；订单含电费/服务费/结算明细）
-- `GET /api/gun/by-token?token=` → 扫码后按枪令牌定位枪，返回枪编号/场站/状态/当前钱包余额（自动锁定本租户）
+- `GET /api/gun/by-token?token=` → 扫码后按枪令牌定位枪，返回枪编号/场站/状态/钱包余额（自动锁定本租户）。`balanceCents` 是**可用余额**，`totalBalanceCents` 是账面余额，`frozenCents` 是预扣冻结额
 - `POST /api/reservations` body `{stationId,gunId}`（同管理员接口，自动绑定当前用户）→ `{id,startAt,status}`
 - `POST /api/reservations/{id}/cancel`
-- `POST /api/charge/start` body `{gunId}` → `{id,orderId,status}`，立即启动，校验余额 ≥ 场站启动门槛
+- `POST /api/charge/start` body `{gunId}` → `{id,orderId,status}`，立即启动。校验**可用余额** ≥ 场站启动门槛 + 启动预扣额；**充电桩必须在线**（离线桩的启机指令会等桩恢复联网后才补发，可能在用户已离开的车位上凭空开充，因此直接拒绝 409）；桩被停用同样拒绝
 - `POST /api/charge/stop` body `{gunId}` → 停止 charging 中的订单
 
 ## 业务规则（服务端强制）
@@ -126,12 +129,14 @@
 1. **互踢**：同设备免踢；不同设备登录踢掉该用户所有旧会话。
 2. **预约**：场站级固定时刻，用户不可改；当天过点顺延次日；预约单未关闭时禁止退款。
 3. **钱包**：tenant_id + user_id 唯一；建用户时不建钱包，首次充值时按当前租户自动创建；所有变动写 append-only 流水；余额以流水为准。
-4. **启动**：余额 ≥ 场站 `startThresholdCents`（默认 50 元）。
+4. **启动**：**可用余额** ≥ 场站 `startThresholdCents`（默认 50 元）+ 场站 `preAuthCents`（启动预扣，默认 0）。
+   - 可用余额 = 账面余额 - 预扣冻结额。预扣在启动时与建订单同事务完成；结算时同一事务内冲销。
+   - 充电桩必须在线才能启动；离线桩返回 409（启机指令会等桩恢复联网后补发，可能在用户已离开的车位上凭空开充）。
 5. **跨租户同手机号**：用户主档按手机号全局唯一，可在多个租户各有一份关联和独立钱包；其他租户首次关联该手机号时须完整输入手机号二次确认。
 6. **编号**：桩号 = 6 位区划码 + 8 位流水 = 14 位；枪号 = 桩号 + 2 位枪序号 = 16 位；设备通信与展示统一用 16 位枪号。
 7. **二维码**：内容 = 全局域名 + `/m/#/charge?token=<随机令牌>`；扫码定位按令牌查库；域名由超管前置配置，改域名后旧码失效。
-8. **断电**：充电中余额 < 场站 `stopThresholdCents`（默认 20 元）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
-9. **退款**：仅退当前余额；存在 `charging` / `pending_settle` 订单或 `pending` / `active` 预约时拒绝；已结算订单不拦截。
+8. **断电**：充电中**可用余额** < 场站 `stopThresholdCents`（默认 20 元）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
+9. **退款**：仅退当前余额；存在 `charging` / `pending_settle` 订单或 `pending` / `active` 预约、或钱包有预扣冻结额时拒绝；已结算订单不拦截。
 10. **结算**：设备上报结束后超过 `settlementTimeoutHours`（默认 24h）自动按最后上报数据结算。
 11. **通知**：SMTP 租户级配置，异步发送，事件包括预约提醒、启动成功/失败、充电完成、余额预警、充值/退款到账。
 12. **充电资费**：结算金额 = 电费 + 服务费。场站可配置损耗率 `lossPercent`，**计费电量 = 表计电量 × (1 + 损耗率)**（四舍五入到 Wh），电费和服务费均按计费电量计算。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，每段差值同样先放大损耗再计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。费用（分）= 计费电量（Wh）× 单价（分/度）÷ 1000（整数截断）；无有效快照的老订单回退到统一单价，避免漏算。结算明细写入 `tariff_detail`，含表计电量、计费电量、损耗率及各段计费电量；订单与用户端均展示电费、服务费和分段明细。

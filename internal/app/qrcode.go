@@ -26,17 +26,19 @@ func (a *App) gunByToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(404, "二维码无效或与当前租户不匹配"))
 		return
 	}
-	// 当前用户在该租户的钱包余额（供扫码页展示）
+	// 当前用户在该租户的钱包余额（供扫码页展示）。
+	// 返回可用余额（账面余额 - 已冻结），冻结中的钱不能再用于启动。
 	balance := int64(0)
-	_, b, berr := a.walletID(s.TenantID, s.TenantUserID)
-	if berr == nil {
-		balance = b
+	frozen := int64(0)
+	if wb, werr := a.walletBalanceOf(s.TenantID, s.TenantUserID); werr == nil {
+		balance = wb.Balance
+		frozen = wb.Frozen
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"gunId": gunID, "pileId": pileID, "gunNo": gunNo, "gunCode": gunCode,
 		"status": status, "deviceNo": deviceNo, "stationId": stationID,
 		"stationName": stationName, "stationAddress": stationAddr,
-		"balanceCents": balance,
+		"balanceCents": balance - frozen, "totalBalanceCents": balance, "frozenCents": frozen,
 	})
 }
 

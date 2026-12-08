@@ -23,7 +23,11 @@ type Station struct {
 	ServiceFeeCentsPerKWh int64
 	LossPercent           float64
 	TariffMode            string
-	Status                string
+	// PreAuthCents 启动充电时预扣冻结的金额（分），0 = 不预扣。
+	PreAuthCents int64
+	// MaxOverdraftCents 本场站允许的最大透支额度（分），0 = 用全局默认。
+	MaxOverdraftCents int64
+	Status            string
 }
 
 type tariffPeriodReq struct {
@@ -49,6 +53,8 @@ type stationReq struct {
 	ServiceFeeCentsPerKWh int64             `json:"serviceFeeCentsPerKwh"`
 	LossPercent           float64           `json:"lossPercent"`
 	TariffMode            string            `json:"tariffMode"`
+	PreAuthCents          int64             `json:"preAuthCents"`
+	MaxOverdraftCents     int64             `json:"maxOverdraftCents"`
 	Periods               []tariffPeriodReq `json:"periods"`
 	Status                string            `json:"status"`
 }
@@ -94,10 +100,30 @@ func normalizeStation(req *stationReq) {
 	if req.LossPercent > 100 {
 		req.LossPercent = 100
 	}
+	// 预扣金额上限 10 万元，防止误填把用户余额一次性冻结光。
+	if req.PreAuthCents < 0 {
+		req.PreAuthCents = 0
+	}
+	if req.PreAuthCents > maxPreAuthCents {
+		req.PreAuthCents = maxPreAuthCents
+	}
+	// 透支额度上限 10 万元；0 表示沿用全局默认。
+	if req.MaxOverdraftCents < 0 {
+		req.MaxOverdraftCents = 0
+	}
+	if req.MaxOverdraftCents > maxOverdraftCentsLimit {
+		req.MaxOverdraftCents = maxOverdraftCentsLimit
+	}
 	if req.Status == "" {
 		req.Status = "active"
 	}
 }
+
+// maxPreAuthCents 单笔预扣金额上限（分），即 10 万元。
+const maxPreAuthCents = 10_000_000
+
+// maxOverdraftCentsLimit 场站可配置的最大透支额度上限（分），即 10 万元。
+const maxOverdraftCentsLimit = 10_000_000
 
 // maxPriceCentsPerKWh 电价/服务费上限（分/度），即 1000 元/度。
 const maxPriceCentsPerKWh = 100000
@@ -197,9 +223,11 @@ func (a *App) savePeriods(stationID int64, periods []tariffPeriodReq) error {
 func (a *App) getStation(id, tenantID int64) (Station, error) {
 	var st Station
 	err := a.DB.QueryRow(`SELECT id,tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,stop_threshold_cents,
-		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
+		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,
+		pre_auth_cents,max_overdraft_cents,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
 		Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.LossPercent, &st.TariffMode, &st.Status)
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh,
+			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents, &st.Status)
 	return st, err
 }
 
@@ -207,7 +235,8 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT st.id,st.tenant_id,st.name,st.address,st.area_code,st.area_name,st.default_start_time,st.start_threshold_cents,st.stop_threshold_cents,
-		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.loss_percent,st.tariff_mode,st.status,COALESCE(t.name,'')
+		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.loss_percent,st.tariff_mode,
+		st.pre_auth_cents,st.max_overdraft_cents,st.status,COALESCE(t.name,'')
 		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -231,7 +260,8 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 		var st Station
 		var tenantName string
 		if err = rows.Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh, &st.LossPercent, &st.TariffMode, &st.Status, &tenantName); err != nil {
+			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh,
+			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents, &st.Status, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -291,6 +321,7 @@ func stationMap(st Station) map[string]any {
 		"stopThresholdCents": st.StopThresholdCents, "warnThresholdCents": st.WarnThresholdCents,
 		"settlementTimeoutHours": st.SettlementTimeoutHrs, "priceCentsPerKwh": st.PriceCentsPerKWh,
 		"serviceFeeCentsPerKwh": st.ServiceFeeCentsPerKWh, "lossPercent": st.LossPercent, "tariffMode": st.TariffMode,
+		"preAuthCents": st.PreAuthCents, "maxOverdraftCents": st.MaxOverdraftCents,
 		"status": st.Status,
 	}
 }
@@ -323,10 +354,12 @@ func (a *App) createStation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := tx.Exec(`INSERT INTO stations(tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,
-		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,status,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
+		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,
+		pre_auth_cents,max_overdraft_cents,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
 		req.StartThresholdCents, req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs,
-		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, now())
+		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode,
+		req.PreAuthCents, req.MaxOverdraftCents, req.Status, now())
 	if err != nil {
 		_ = tx.Rollback()
 		writeErr(w, err)
@@ -381,16 +414,18 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 	}
 	if current(r).Role == "super" {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,status=?
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,
+			pre_auth_cents=?,max_overdraft_cents=?,status=?
 			WHERE id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, id)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents, req.Status, id)
 	} else {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
-			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,status=?
+			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,
+			pre_auth_cents=?,max_overdraft_cents=?,status=?
 			WHERE id=? AND tenant_id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.Status, id, current(r).TenantID)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents, req.Status, id, current(r).TenantID)
 	}
 	if err != nil {
 		_ = tx.Rollback()
@@ -696,13 +731,15 @@ type gunInfo struct {
 	StationID int64
 	// PileEnabled 是所属桩的运营启用状态：false 表示该桩已停用，不能再启动新的充电。
 	PileEnabled bool
+	// PileStatus 是所属桩的设备连通状态：pending 未接入 / online 在线 / offline 离线。
+	PileStatus string
 }
 
 func (a *App) getGun(id, tenantID int64) (gunInfo, error) {
 	var g gunInfo
-	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled FROM guns g
+	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
 		JOIN piles p ON p.id=g.pile_id WHERE g.id=? AND g.tenant_id=?`, id, tenantID).
-		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled)
+		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus)
 	return g, err
 }
 

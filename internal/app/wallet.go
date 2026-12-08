@@ -39,7 +39,7 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
-	query := `SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,u.id,u.phone,u.name,COALESCE(t.name,'')
+	query := `SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.frozen_cents,w.status,u.id,u.phone,u.name,COALESCE(t.name,'')
 		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN tenants t ON t.id=w.tenant_id WHERE 1=1`
 	args := []any{}
@@ -68,14 +68,15 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, tenantID, tuID, balance, uid int64
+		var id, tenantID, tuID, balance, frozen, uid int64
 		var status, phone, name, tenantName string
-		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &uid, &phone, &name, &tenantName); err != nil {
+		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &frozen, &status, &uid, &phone, &name, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "tenantId": tenantID, "tenantUserId": tuID, "userId": uid,
-			"balanceCents": balance, "status": status, "phone": phone, "name": name, "tenantName": tenantName})
+			"balanceCents": balance, "frozenCents": frozen, "availableCents": balance - frozen,
+			"status": status, "phone": phone, "name": name, "tenantName": tenantName})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -132,18 +133,19 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) myWallet(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	id, balance, err := a.walletID(s.TenantID, s.TenantUserID)
+	wb, err := a.walletBalanceOf(s.TenantID, s.TenantUserID)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "balanceCents": balance})
+	writeJSON(w, http.StatusOK, map[string]any{"id": wb.WalletID, "balanceCents": wb.Balance,
+		"frozenCents": wb.Frozen, "availableCents": wb.Available})
 }
 
 // myWallets 返回当前用户在所有租户下的钱包余额，仅包含本人钱包。
 func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	rows, err := a.DB.Query(`SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.status,COALESCE(t.name,''),COALESCE(u.name,''),COALESCE(u.phone,'')
+	rows, err := a.DB.Query(`SELECT w.id,w.tenant_id,w.tenant_user_id,w.balance_cents,w.frozen_cents,w.status,COALESCE(t.name,''),COALESCE(u.name,''),COALESCE(u.phone,'')
 		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN tenants t ON t.id=w.tenant_id
 		WHERE tu.user_id=? AND tu.status='active' ORDER BY w.tenant_id`, s.UserID)
@@ -154,15 +156,15 @@ func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, tenantID, tuID, balance int64
+		var id, tenantID, tuID, balance, frozen int64
 		var status, tenantName, name, phone string
-		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &status, &tenantName, &name, &phone); err != nil {
+		if err = rows.Scan(&id, &tenantID, &tuID, &balance, &frozen, &status, &tenantName, &name, &phone); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "tenantId": tenantID, "tenantUserId": tuID,
-			"userId": s.UserID, "balanceCents": balance, "status": status, "tenantName": tenantName,
-			"name": name, "phone": phone})
+			"userId": s.UserID, "balanceCents": balance, "frozenCents": frozen, "availableCents": balance - frozen,
+			"status": status, "tenantName": tenantName, "name": name, "phone": phone})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -235,51 +237,73 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		return
 	}
 	amount := sign * req.Amount
-	bizNo := strings.TrimSpace(req.BizNo)
-	if bizNo == "" {
-		prefix := "RC"
-		if kind == "refund" {
-			prefix = "RF"
-		}
-		bizNo = prefix + randomHex(12)
+	bizNo, err := a.normalizeBizNo(kind, tenantID, req.BizNo)
+	if err != nil {
+		writeErr(w, err)
+		return
 	}
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	// 流水写入与余额更新必须在同一事务内。
+	// 早期实现是两条各自自动提交的 Exec：中间崩溃、磁盘写满或 DB 忙超时，
+	// 都会留下「流水已写、余额没动」的账实不符，而且**不可自愈** ——
+	// 幂等键已经写进流水表，用同一个 bizNo 重试会被幂等查询当成重复提交，
+	// 余额永远补不上，只能人工改库。
+	tx, err := a.DB.Begin()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 幂等查询放进事务，避免 check-then-act 竞态。
 	// 幂等查询按租户 + 单号：biz_no 曾是全局唯一，租户 A 抢占某单号后，
 	// 租户 B 的同号退款会命中这里并被当成「重复提交」直接返回成功，
 	// 但用户实际一分钱没收到。改为租户内唯一后，此处必须带上 tenant_id。
 	var existing int64
-	if err = a.DB.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&existing); err == nil {
+	err = tx.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&existing)
+	if err == nil {
+		_ = tx.Rollback()
 		writeJSON(w, http.StatusOK, map[string]any{"id": existing, "duplicate": true})
 		return
 	}
-	wid, balance, err := a.walletID(tenantID, tuID)
+	if err != sql.ErrNoRows {
+		writeErr(w, err)
+		return
+	}
+
+	var wid, balance, frozen int64
+	err = tx.QueryRow(`SELECT id,balance_cents,frozen_cents FROM wallets WHERE tenant_id=? AND tenant_user_id=?`, tenantID, tuID).Scan(&wid, &balance, &frozen)
 	if err == sql.ErrNoRows && kind == "recharge" {
 		// 充值时按当前租户自动创建钱包（建用户时不建钱包）。
-		res, ierr := a.DB.Exec(`INSERT OR IGNORE INTO wallets(tenant_id,tenant_user_id,balance_cents,updated_at) VALUES(?,?,0,?)`, tenantID, tuID, now())
-		if ierr != nil {
-			writeErr(w, ierr)
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO wallets(tenant_id,tenant_user_id,balance_cents,updated_at) VALUES(?,?,0,?)`, tenantID, tuID, now()); err != nil {
+			writeErr(w, err)
 			return
 		}
-		_ = res
-		wid, balance, err = a.walletID(tenantID, tuID)
+		err = tx.QueryRow(`SELECT id,balance_cents,frozen_cents FROM wallets WHERE tenant_id=? AND tenant_user_id=?`, tenantID, tuID).Scan(&wid, &balance, &frozen)
 	}
 	if err != nil {
-		writeErr(w, fail(404, "钱包不存在"))
+		writeErr(w, err)
 		return
 	}
 	if kind == "refund" {
+		if frozen > 0 {
+			// 有钱被预扣冻结（充电中或待结算），退走这笔钱会导致结算时透支。
+			writeErr(w, fail(409, "存在预扣冻结金额，不能退款"))
+			return
+		}
 		if balance < req.Amount {
 			writeErr(w, fail(409, "退款金额超过当前余额"))
 			return
 		}
 		var openOrders, openRes int
-		if err = a.DB.QueryRow(`SELECT COUNT(*) FROM orders WHERE tenant_user_id=? AND status IN ('charging','pending_settle')`, tuID).Scan(&openOrders); err != nil {
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM orders WHERE tenant_user_id=? AND status IN ('charging','pending_settle')`, tuID).Scan(&openOrders); err != nil {
 			writeErr(w, err)
 			return
 		}
-		if err = a.DB.QueryRow(`SELECT COUNT(*) FROM reservations WHERE tenant_user_id=? AND status IN ('pending','active')`, tuID).Scan(&openRes); err != nil {
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM reservations WHERE tenant_user_id=? AND status IN ('pending','active')`, tuID).Scan(&openRes); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -293,14 +317,25 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		writeErr(w, fail(409, "余额不足"))
 		return
 	}
-	_, err = a.DB.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
+	if _, err = tx.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, kind, amount, after, req.Method, req.VoucherNo,
-		req.Remark, s.UserID, bizNo, now())
+		req.Remark, s.UserID, bizNo, now()); err != nil {
+		writeErr(w, err)
+		return
+	}
+	// 余额用原子增量更新并带余额守卫：既避免并发覆盖（读-改-写丢更新），
+	// 也保证余额不会被写成负数。
+	res, err := tx.Exec(`UPDATE wallets SET balance_cents=balance_cents+?,updated_at=? WHERE id=? AND balance_cents+?>=0`,
+		amount, now(), wid, amount)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if _, err = a.DB.Exec(`UPDATE wallets SET balance_cents=?,updated_at=? WHERE id=?`, after, now(), wid); err != nil {
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeErr(w, fail(409, "余额不足"))
+		return
+	}
+	if err = tx.Commit(); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -316,4 +351,43 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 	}
 	a.enqueueNotify(tenantID, req.UserID, kind, subject,
 		subject+"，金额 "+moneyText(req.Amount)+"，当前余额 "+moneyText(after)+"。")
+}
+
+// normalizeBizNo 生成钱包流水的幂等单号。
+//
+// 客户端提供的 bizNo 只能当作「幂等票据」，不能直接当唯一键使用。
+// 结算流水的单号是「CS+订单号」，而订单号是全局自增、完全可预测的：
+// 若客户端能直接占用这个命名空间，就可以先发一笔 1 分钱的充值把单号占住，
+// 后续该订单结算时命中幂等查询、整笔扣款被跳过 —— 用户白嫖充电且账实不符。
+//
+// 因此客户端单号统一加「类型:租户ID:」前缀；
+// 服务端生成的结算单号保持原样（历史已结算流水依赖它做幂等匹配）。
+func (a *App) normalizeBizNo(kind string, tenantID int64, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		prefix := "RC"
+		if kind == "refund" {
+			prefix = "RF"
+		}
+		return prefix + randomHex(12), nil
+	}
+	if len(raw) > 64 || !safeBizToken(raw) {
+		return "", fail(400, "幂等单号只能包含字母、数字、下划线或短横线，且不超过 64 位")
+	}
+	return kind + ":" + strconv.FormatInt(tenantID, 10) + ":" + raw, nil
+}
+
+// safeBizToken 判断幂等单号是否只含安全字符，避免把任意文本塞进 biz_no。
+func safeBizToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }

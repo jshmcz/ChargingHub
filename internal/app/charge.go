@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -70,13 +71,16 @@ func (a *App) createReservation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(409, "该充电枪已被预约或正在充电"))
 		return
 	}
-	_, balance, err := a.walletID(s.TenantID, tuID)
+	// 预约也要看可用余额：预约到点会自动启动充电并预扣，
+	// 此刻冻结中的钱不能被重复承诺。
+	wb, err := a.walletBalanceOf(s.TenantID, tuID)
 	if err != nil {
 		writeErr(w, fail(404, "钱包不存在"))
 		return
 	}
-	if balance < st.StartThresholdCents {
-		writeErr(w, fail(409, "钱包余额不足，启动需至少 "+moneyText(st.StartThresholdCents)))
+	need := st.StartThresholdCents + preAuthAmount(st)
+	if wb.Available < need {
+		writeErr(w, fail(409, "可用余额不足，启动需至少 "+moneyText(need)))
 		return
 	}
 	startAt := nextStartTime(st.DefaultStartTime)
@@ -214,18 +218,23 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(409, "该充电枪已被预约或正在充电"))
 		return
 	}
-	_, balance, err := a.walletID(s.TenantID, tuID)
+	// 余额判定必须看「可用余额」= 账面余额 - 已冻结。
+	// 冻结中的钱已经被别的订单预扣走了，不能再用来启动新订单。
+	wb, err := a.walletBalanceOf(s.TenantID, tuID)
 	if err != nil {
 		writeErr(w, fail(404, "钱包不存在"))
 		return
 	}
-	if balance < st.StartThresholdCents {
-		writeErr(w, fail(409, "余额需不少于 "+moneyText(st.StartThresholdCents)+" 才能启动"))
+	preAuth := preAuthAmount(st)
+	need := st.StartThresholdCents + preAuth
+	if wb.Available < need {
+		writeErr(w, fail(409, "可用余额需不少于 "+moneyText(need)+" 才能启动"))
 		return
 	}
-	orderID, err := a.insertOrder(s.TenantID, st.ID, g.ID, tuID, 0)
+	// 预扣 + 建订单在同一事务里：冻结成功但订单没建成会留下解冻不掉的冻结额。
+	orderID, err := a.freezeAndCreateOrder(s.TenantID, st.ID, g.ID, tuID, 0, preAuth)
 	if err != nil {
-		writeErr(w, err)
+		writeErr(w, fail(409, err.Error()))
 		return
 	}
 	_, _ = a.DB.Exec(`UPDATE guns SET status='charging' WHERE id=?`, g.ID)
@@ -389,10 +398,11 @@ func (a *App) settleOrder(orderID int64) error {
 	var price, serviceFee int64
 	var loss float64
 	var mode string
+	var stationOverdraft int64
 	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
-		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.loss_percent,s.tariff_mode
+		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.loss_percent,s.tariff_mode,s.max_overdraft_cents
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &loss, &mode)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &loss, &mode, &stationOverdraft)
 	if err != nil {
 		return err
 	}
@@ -410,17 +420,23 @@ func (a *App) settleOrder(orderID int64) error {
 	amount := bd.EnergyFeeCents + bd.ServiceFeeCents
 	detail := detailJSON(bd)
 
-	wid, balance, err := a.walletID(tenantID, tuID)
+	wb, err := a.walletBalanceOf(tenantID, tuID)
 	if err != nil {
 		return err
 	}
+	wid := wb.WalletID
+	balance := wb.Balance
+	// 透支上限优先级：钱包自定义额度 > 场站配置 > 全局默认。
+	limit := wb.overdraftLimit(stationOverdraft)
 	after := balance - amount
-	if after < -settleOverdraftLimitCents {
+	if after < -limit {
 		// 透支超限：不写负余额，订单保持待结算，等人工处理或余额充值后重试。
 		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d)",
-			orderID, -after, settleOverdraftLimitCents, balance, amount)
+			orderID, -after, limit, balance, amount)
 		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, amount)
 	}
+	// 结算幂等单号。服务端生成，客户端无法占用这个命名空间
+	// （充值/退款的客户端单号会被加上「类型:租户ID:」前缀，见 normalizeBizNo）。
 	bizNo := "CS" + strconv.FormatInt(orderID, 10)
 
 	tx, err := a.DB.Begin()
@@ -429,21 +445,53 @@ func (a *App) settleOrder(orderID int64) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int64
-	if err = tx.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&exists); err == nil {
-		// 流水已存在（此前已扣款），只补订单状态，保证幂等。
+	// 幂等判定：必须是「本订单的消费流水」才算此前已扣款。
+	//
+	// 早期实现只比对 (tenant_id, biz_no)，不校验 kind / wallet_id / tenant_user_id，
+	// 于是客户端可以先发一笔 1 分钱的充值把「CS+订单号」这个完全可预测的单号占住，
+	// 后续该订单结算时命中幂等查询、整笔扣款被直接跳过 —— 用户白嫖充电，
+	// 订单显示已结算、余额却分毫未动，账实不符且审计链断裂。
+	var lID, lWallet, lTU int64
+	var lKind string
+	err = tx.QueryRow(`SELECT id,wallet_id,tenant_user_id,kind FROM wallet_ledgers
+		WHERE tenant_id=? AND biz_no=?`, tenantID, bizNo).Scan(&lID, &lWallet, &lTU, &lKind)
+	if err == nil {
+		if lKind != "consume" || lWallet != wid || lTU != tuID {
+			return fmt.Errorf("幂等单号 %s 已被非本订单的消费流水占用(kind=%s)，拒绝结算", bizNo, lKind)
+		}
+		// 确实是本订单的消费流水 → 幂等补状态，保证不重复扣款。
+		// 预扣也要一并冲销：上次结算已写流水但没走完收尾（崩溃）时，
+		// 冻结额会一直占着用户的可用余额。
+		if err = a.settlePreAuthInTx(tx, orderID, wid); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
 			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	// 冲销预扣：先把启动时冻结的那笔钱解冻，再按实际消费扣款。
+	// 两者同一事务，避免出现「钱已扣但还冻着」或「已解冻但没扣款」。
+	if err = a.settlePreAuthInTx(tx, orderID, wid); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算(电费"+moneyText(bd.EnergyFeeCents)+" 服务费"+moneyText(bd.ServiceFeeCents)+")", 0, bizNo, now()); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE wallets SET balance_cents=?,updated_at=? WHERE id=?`, after, now(), wid); err != nil {
+	// 余额用原子扣减并带透支守卫：避免并发下的读-改-写丢更新，
+	// 也保证余额不会被扣穿到透支上限以下。
+	res, err := tx.Exec(`UPDATE wallets SET balance_cents=balance_cents-?,updated_at=?
+		WHERE id=? AND balance_cents-?>=?`, amount, now(), wid, amount, -limit)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("结算失败：钱包余额已被并发修改，请重试")
 	}
 	if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
 		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
@@ -527,16 +575,19 @@ func (a *App) schedulerTick() {
 			_, _ = a.DB.Exec(`UPDATE reservations SET start_at=?,postpone_count=postpone_count+1 WHERE id=?`, next.Format(time.RFC3339), d.id)
 			continue
 		}
-		_, balance, err := a.walletID(d.tid, d.tu)
-		if err != nil || balance < st.StartThresholdCents {
+		// 余额判定按可用余额（账面余额 - 已冻结），
+		// 冻结中的钱已被别的订单预扣走，不能重复承诺。
+		wb, err := a.walletBalanceOf(d.tid, d.tu)
+		preAuth := preAuthAmount(st)
+		if err != nil || wb.Available < st.StartThresholdCents+preAuth {
 			a.closeReservation(d.id, "failed")
 			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
 				"余额不足或钱包异常，预约已取消，请充值后重新预约。", d.gid)
 			continue
 		}
 		var gun gunInfo
-		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled FROM guns g
-			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID, &gun.PileEnabled); err != nil {
+		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
+			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID, &gun.PileEnabled, &gun.PileStatus); err != nil {
 			a.closeReservation(d.id, "failed")
 			continue
 		}
@@ -548,8 +599,20 @@ func (a *App) schedulerTick() {
 				"该充电桩已停用，预约已取消，请重新选择其他场站。", d.gid)
 			continue
 		}
-		orderID, err := a.insertOrder(d.tid, d.sid, d.gid, d.tu, d.id)
+		// 桩当前离线：启机指令会等桩上线后补发，用户多半已经离开车位。
+		// 与手动启动保持一致：直接取消预约并告知。
+		if gun.PileStatus != "online" {
+			a.closeReservation(d.id, "failed")
+			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+				"充电桩当前不在线，预约已取消，请稍后重新预约。", d.gid)
+			continue
+		}
+		orderID, err := a.freezeAndCreateOrder(d.tid, d.sid, d.gid, d.tu, d.id, preAuth)
 		if err != nil {
+			// 预扣失败（可用余额被并发占用）→ 预约失败并通知。
+			a.closeReservation(d.id, "failed")
+			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+				"可用余额不足或钱包异常，预约已取消，请充值后重新预约。", d.gid)
 			continue
 		}
 		_, _ = a.DB.Exec(`UPDATE reservations SET status='active',started_at=? WHERE id=?`, now(), d.id)
@@ -578,19 +641,21 @@ func (a *App) schedulerTick() {
 	}
 	rows.Close()
 	for _, v := range lives {
-		_, balance, err := a.walletID(v.tid, v.tu)
+		// 断电/预警必须看「可用余额」（账面余额 - 已冻结）。
+		// 冻结中的钱已被别的订单预扣走，继续充电等于把同一笔余额重复承诺。
+		wb, err := a.walletBalanceOf(v.tid, v.tu)
 		if err != nil {
 			continue
 		}
-		if balance < v.stop {
-			a.stopOrderByScheduler(v.id, v.gid, "余额低于断电阈值，已自动停止")
+		if wb.Available < v.stop {
+			a.stopOrderByScheduler(v.id, v.gid, "可用余额低于断电阈值，已自动停止")
 			continue
 		}
-		if balance < v.warn {
+		if wb.Available < v.warn {
 			if last, ok := a.warned[v.id]; !ok || time.Since(last) > time.Hour {
 				a.warned[v.id] = time.Now()
 				a.enqueueNotify(v.tid, a.userIDOfTenantUser(v.tu), "low_balance", "余额预警",
-					"当前余额 "+moneyText(balance)+"，低于预警值，请及时充值，否则将自动断电。", v.gid)
+					"当前可用余额 "+moneyText(wb.Available)+"，低于预警值，请及时充值，否则将自动断电。", v.gid)
 			}
 		}
 	}
