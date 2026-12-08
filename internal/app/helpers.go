@@ -169,6 +169,29 @@ func scopeTenant(r *http.Request, requested int64) (int64, error) {
 	return requested, nil
 }
 
+// tenantActive 校验租户是否处于可服务状态。
+//
+// tenants.status 此前只被写不被读：租户被停用（欠费停服、合同到期）后，
+// 该租户的用户照常登录、照常开充，运营的停用动作形同虚设。
+// 这里补上读取与拦截，登录与开充两条路径都会用到。
+func (a *App) tenantActive(tenantID int64) error {
+	if tenantID <= 0 {
+		return nil // 超管无租户上下文
+	}
+	var status string
+	err := a.DB.QueryRow(`SELECT status FROM tenants WHERE id=?`, tenantID).Scan(&status)
+	if err == sql.ErrNoRows {
+		return fail(404, "租户不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if status != "active" {
+		return fail(409, "租户已停用，无法使用充电服务")
+	}
+	return nil
+}
+
 // keywordClause 生成用户姓名/手机号等字段的模糊匹配条件。
 // cols 为已带表别名的列名或表达式，例如 u.name、COALESCE(t.name,”)。
 func keywordClause(keyword string, cols ...string) (string, []any) {

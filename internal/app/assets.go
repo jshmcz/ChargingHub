@@ -743,6 +743,26 @@ func (a *App) getGun(id, tenantID int64) (gunInfo, error) {
 	return g, err
 }
 
+// getGunForScope 按会话作用域读取充电枪。
+//
+// 超管可见全部租户的枪（超管 TenantID 恒为 0，按租户过滤必然查不到），
+// 其余角色锁定本租户。
+func (a *App) getGunForScope(id int64, s Session) (gunInfo, error) {
+	if s.Role == "super" {
+		return a.getGunAnyTenant(id)
+	}
+	return a.getGun(id, s.TenantID)
+}
+
+// getGunAnyTenant 不限租户读取充电枪（仅供超管使用）。
+func (a *App) getGunAnyTenant(id int64) (gunInfo, error) {
+	var g gunInfo
+	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
+		JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, id).
+		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus)
+	return g, err
+}
+
 // getStationTariffs 返回场站的分时段资费配置（含计费模式与默认单价），用于前端编辑回填。
 func (a *App) getStationTariffs(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")

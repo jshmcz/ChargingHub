@@ -110,6 +110,12 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		tenantID, tenantUserID, effectiveRole = chosen.tid, chosen.id, chosen.role
+		// 租户被停用后不允许登录：运营停用租户（欠费停服等）若仍能登录开充，
+		// 停用动作形同虚设。超管不受影响（不受任何租户状态约束）。
+		if err = a.tenantActive(tenantID); err != nil {
+			writeErr(w, err)
+			return
+		}
 	}
 
 	a.mu.Lock()
