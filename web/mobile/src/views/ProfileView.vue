@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Button, Cell, CellGroup, Field, NavBar, Popup, Tag, showConfirmDialog, showToast } from 'vant'
+import { Badge, Button, Cell, CellGroup, Field, NavBar, Popup, Tag, showConfirmDialog, showToast } from 'vant'
 import { authApi } from '@/api/auth'
+import { messagesApi } from '@/api/alerts'
 import { useAuthStore } from '@/stores/auth'
 import { roleText } from '@/utils/format'
 import { passwordStrengthError } from '@/utils/password'
@@ -10,6 +11,28 @@ import { passwordStrengthError } from '@/utils/password'
 const router = useRouter()
 const auth = useAuthStore()
 const loggingOut = ref(false)
+
+// 站内信未读数（红点）。
+const unreadMessages = ref(0)
+let unreadTimer: number | undefined
+
+async function refreshUnread(): Promise<void> {
+  try {
+    const res = await messagesApi.unreadCount()
+    unreadMessages.value = res.unread ?? 0
+  } catch {
+    // 角标不是关键路径，取不到就保持原值。
+  }
+}
+
+onMounted(() => {
+  void refreshUnread()
+  unreadTimer = window.setInterval(() => void refreshUnread(), 60000)
+})
+
+onUnmounted(() => {
+  if (unreadTimer) window.clearInterval(unreadTimer)
+})
 
 async function logout(): Promise<void> {
   try {
@@ -99,6 +122,12 @@ async function submitPassword(): Promise<void> {
     <div class="section-title">功能</div>
     <CellGroup inset>
       <Cell title="预约记录" icon="calendar-o" is-link to="/reservations" />
+      <!-- 站内信入口带未读红点：余额预警、订单退款这类消息只有这里能看到 -->
+      <Cell title="站内信" icon="chat-o" is-link to="/messages">
+        <template #value>
+          <Badge v-if="unreadMessages > 0" :content="unreadMessages > 99 ? '99+' : String(unreadMessages)" />
+        </template>
+      </Cell>
       <Cell title="通知记录" icon="bell" is-link to="/notifications" />
       <Cell title="修改密码" icon="shield-o" is-link @click="openPassword" />
       <Cell v-if="auth.isManager" title="管理入口" icon="setting-o" is-link to="/admin" />

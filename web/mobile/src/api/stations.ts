@@ -1,12 +1,21 @@
-import { get, post, put } from './request'
+import { get, post, put, request } from './request'
 import type {
   Gun,
   Pile,
+  PileMaintenanceStatus,
   PilePayload,
   Station,
   StationPayload,
   StationTariffs,
 } from './types'
+
+/** 批量导入桩的结果 */
+export interface PileImportResult {
+  /** 成功创建的桩列表 */
+  created: { index: number; deviceNo: string; gunCount: number; gunCodes?: string[] }[]
+  /** 失败明细 */
+  failed: { index: number; reason: string }[]
+}
 
 export const stationApi = {
   /** 用户端 / 管理端共用，返回本租户场站（含枪状态）。keyword 按名称/地址/地区/租户模糊查询 */
@@ -50,5 +59,43 @@ export const stationApi = {
 
   updatePileNotify(id: number, notifyEnabled: boolean): Promise<Pile> {
     return put<Pile>(`/piles/${id}`, { notifyEnabled })
+  },
+
+  /**
+   * 标记桩的运维状态（正常 / 故障 / 检修中）。
+   *
+   * 与「启用」开关不同：启用开关控制是否接单，
+   * 运维状态表达的是「这台桩现在不能用」，两者都会阻止新的充电启动。
+   */
+  updatePileMaintenance(id: number, maintenanceStatus: PileMaintenanceStatus): Promise<Pile> {
+    return put<Pile>(`/piles/${id}`, { maintenanceStatus })
+  },
+
+  /** 登记额定功率（kW），0 表示清除 */
+  updatePileRatedPower(id: number, ratedPowerKw: number): Promise<Pile> {
+    return put<Pile>(`/piles/${id}`, { ratedPowerKw })
+  },
+
+  /**
+   * 删除充电桩。
+   *
+   * 后端会拒绝删除仍有充电订单的桩（历史订单要能追溯到桩编号）。
+   */
+  removePile(id: number): Promise<boolean> {
+    return request<boolean>(`/piles/${id}`, { method: 'DELETE' })
+  },
+
+  /**
+   * 批量导入充电桩。
+   *
+   * text 为纯文本：每行一条「桩编号,枪数,额定功率」，
+   * 桩编号可留空由平台自动生成。
+   * 返回 { created, failed }。
+   */
+  importPiles(payload: { stationId: number; text: string }): Promise<PileImportResult> {
+    return request<PileImportResult>('/piles/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 }

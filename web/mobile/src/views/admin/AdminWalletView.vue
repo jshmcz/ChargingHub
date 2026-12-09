@@ -12,6 +12,7 @@ import {
   Radio,
   RadioGroup,
   Tag,
+  showConfirmDialog,
   showToast,
 } from 'vant'
 import { adminApi } from '@/api/admin'
@@ -89,6 +90,12 @@ function onUserChange(value: unknown): void {
   userPopup.value = false
 }
 
+/**
+ * 单次充值/退款金额上限（分），与后端 maxWalletAmountCents（100 万元）一致。
+ * 后端会拒绝超限金额，但那时用户已经填完一整页表单了 —— 在输入时就拦。
+ */
+const MAX_AMOUNT_CENTS = 100_000_000
+
 async function submit(kind: 'recharge' | 'refund'): Promise<void> {
   if (!selectedUserId.value) {
     showToast('请先选择用户')
@@ -97,6 +104,29 @@ async function submit(kind: 'recharge' | 'refund'): Promise<void> {
   const amount = Number(form.amountCents)
   if (!Number.isInteger(amount) || amount <= 0) {
     showToast('金额需为正整数（单位：分）')
+    return
+  }
+  if (amount > MAX_AMOUNT_CENTS) {
+    showToast(`单次金额不能超过 ${MAX_AMOUNT_CENTS / 100} 元`)
+    return
+  }
+
+  // 二次确认：充值/退款直接改动用户余额，是不可逆的资金操作。
+  // 手机端按钮小、误触概率高，且这类操作事后只能靠人工冲正纠错。
+  // 早期这里一点就提交，运营误触一次就是一个真实的钱包变动。
+  const actionText = kind === 'recharge' ? '充值' : '退款'
+  const targetName = selectedUser.value
+    ? `${selectedUser.value.name || '用户'}（${selectedUser.value.phone || '—'}）`
+    : '该用户'
+  try {
+    await showConfirmDialog({
+      title: `确认${actionText}`,
+      message: `即将为 ${targetName} ${actionText} ${(amount / 100).toFixed(2)} 元，确认继续？`,
+      confirmButtonText: '确认',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    // 用户取消
     return
   }
 

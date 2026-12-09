@@ -56,6 +56,34 @@ function isIdle(gun: Gun): boolean {
   return ['available', 'idle', 'free'].includes(gun.status)
 }
 
+/**
+ * 该枪所属桩是否被人工标记为故障/检修。
+ *
+ * 设备在线不代表桩能用：枪线接、计费板故障这类问题设备侧看不出来。
+ * 用户端必须把这类桩显式标出来并禁用按钮 ——
+ * 让用户扫到一台坏桩、启动失败再退款，体验远比提前说明糟糕。
+ */
+function isPileUnavailable(gun: Gun): boolean {
+  const m = gun.maintenanceStatus
+  return m === 'fault' || m === 'maintenance'
+}
+
+function maintenanceText(status?: string): string {
+  if (status === 'fault') return '故障'
+  if (status === 'maintenance') return '检修中'
+  return '正常'
+}
+
+/** 桩的补充说明：桩号 + 额定功率 + 健康度 + 固件版本 */
+function gunMeta(gun: Gun): string {
+  const parts: string[] = []
+  if (gun.deviceNo) parts.push(`桩 ${gun.deviceNo}`)
+  if (gun.ratedPowerKw) parts.push(`${gun.ratedPowerKw} kW`)
+  if (gun.health !== undefined && gun.health !== null) parts.push(`健康 ${gun.health}`)
+  if (gun.firmwareVersion) parts.push(`固件 ${gun.firmwareVersion}`)
+  return parts.join(' · ')
+}
+
 async function load(): Promise<void> {
   loading.value = true
   try {
@@ -144,6 +172,8 @@ onMounted(load)
     <template v-else>
       <CellGroup inset>
         <Cell title="场站地址" :value="station?.address || '-'" />
+        <Cell v-if="station?.contactPhone" title="场站电话" :value="station.contactPhone" />
+        <Cell v-if="station?.businessHours" title="营业时间" :value="station.businessHours" />
         <Cell title="默认启动时间" :value="station?.defaultStartTime || '-'" />
         <Cell title="启动门槛" :value="`¥${formatCents(station?.startThresholdCents)}`" />
         <Cell title="断电 / 预警门槛" :value="`¥${formatCents(station?.stopThresholdCents)} / ¥${formatCents(station?.warnThresholdCents)}`" />
@@ -158,6 +188,9 @@ onMounted(load)
           :value="`¥${centsToYuan(currentPriceCents).toFixed(2)} / ¥${centsToYuan(currentServiceCents).toFixed(2)} 元/度`"
         />
         <Cell v-if="station?.lossPercent" title="损耗率" :value="`${station.lossPercent}%`" />
+        <Cell v-if="(station?.freeMinutes ?? 0) > 0" title="免单时长" :value="`前 ${station?.freeMinutes} 分钟免电费`" />
+        <Cell v-if="(station?.minFeeCents ?? 0) > 0" title="起步价" :value="`¥${formatCents(station?.minFeeCents)}（电费保底）`" />
+        <Cell v-if="(station?.maxFeeCents ?? 0) > 0" title="封顶价" :value="`¥${formatCents(station?.maxFeeCents)}（单笔电费上限）`" />
         <template v-if="station?.tariffMode === 'tou' && periods.length">
           <Cell
             v-for="p in periods"
@@ -177,22 +210,38 @@ onMounted(load)
             <template #title>
               <div class="row-between gun-title">
                 <span class="gun-name">枪 {{ gunLabel(gun) }}</span>
-                <Tag :type="gunStatusType(gun.status)" size="medium">
-                  {{ gunStatusText(gun.status) }}
-                </Tag>
+                <div class="row" style="gap: 6px">
+                  <Tag
+                    v-if="isPileUnavailable(gun)"
+                    :type="gun.maintenanceStatus === 'fault' ? 'danger' : 'warning'"
+                    size="medium"
+                  >
+                    {{ maintenanceText(gun.maintenanceStatus) }}
+                  </Tag>
+                  <Tag :type="gunStatusType(gun.status)" size="medium">
+                    {{ gunStatusText(gun.status) }}
+                  </Tag>
+                </div>
               </div>
+              <div v-if="gunMeta(gun)" class="muted" style="font-size: 12px">{{ gunMeta(gun) }}</div>
             </template>
             <template #value>
               <div class="gun-actions">
                 <Button
                   size="small"
                   type="primary"
-                  :disabled="!isIdle(gun)"
+                  :disabled="!isIdle(gun) || isPileUnavailable(gun)"
                   @click="handleStart(gun)"
                 >
                   立即充电
                 </Button>
-                <Button size="small" plain type="primary" @click="handleReserve(gun)">
+                <Button
+                  size="small"
+                  plain
+                  type="primary"
+                  :disabled="isPileUnavailable(gun)"
+                  @click="handleReserve(gun)"
+                >
                   预约
                 </Button>
               </div>

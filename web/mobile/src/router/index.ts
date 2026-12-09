@@ -59,6 +59,15 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '通知记录' },
   },
   {
+    // 充电用户视角的站内信：余额预警、订单退款、异常提醒。
+    // 早期只有 /admin/messages（角色白名单不含 user），
+    // 普通充电用户根本没有任何入口，站内信通道等于白建。
+    path: '/messages',
+    name: 'Messages',
+    component: () => import('@/views/MessagesView.vue'),
+    meta: { title: '站内信' },
+  },
+  {
     path: '/admin',
     name: 'AdminHome',
     component: () => import('@/views/admin/AdminHomeView.vue'),
@@ -99,6 +108,30 @@ const routes: RouteRecordRaw[] = [
     name: 'AdminSmtp',
     component: () => import('@/views/admin/AdminSmtpView.vue'),
     meta: { title: 'SMTP 邮件配置', roles: ['super', 'tenant_admin'] },
+  },
+  {
+    path: '/admin/alerts',
+    name: 'AdminAlerts',
+    component: () => import('@/views/admin/AdminAlertsView.vue'),
+    meta: { title: '告警中心', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
+    path: '/admin/messages',
+    name: 'AdminMessages',
+    component: () => import('@/views/admin/AdminMessagesView.vue'),
+    meta: { title: '站内信', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
+    path: '/admin/device-commands',
+    name: 'AdminDeviceCommands',
+    component: () => import('@/views/admin/AdminDeviceCommandsView.vue'),
+    meta: { title: '设备指令', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
+    path: '/admin/audit-logs',
+    name: 'AdminAuditLogs',
+    component: () => import('@/views/admin/AdminAuditLogsView.vue'),
+    meta: { title: '审计日志', roles: ['super', 'tenant_admin'] },
   },
   { path: '/:pathMatch(.*)*', redirect: '/home' },
 ]
