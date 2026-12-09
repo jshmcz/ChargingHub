@@ -27,7 +27,20 @@ type Station struct {
 	PreAuthCents int64
 	// MaxOverdraftCents 本场站允许的最大透支额度（分），0 = 用全局默认。
 	MaxOverdraftCents int64
-	Status            string
+	// ContactPhone 场站对外联系电话。
+	ContactPhone string
+	// BusinessHours 营业时间描述，如「00:00-24:00」。
+	BusinessHours string
+	// Lng / Lat 场站经纬度（度）。0 表示未知坐标。
+	Lng float64
+	Lat float64
+	// FreeMinutes 免单时长（分钟）：用户在免单时长内结束充电不扣电费。
+	FreeMinutes int
+	// MinFeeCents 起步价（分）：订单电费低于此值按此值收。
+	MinFeeCents int64
+	// MaxFeeCents 封顶价（分）：单笔订单费用上限，0 = 不封顶。
+	MaxFeeCents int64
+	Status       string
 }
 
 type tariffPeriodReq struct {
@@ -55,12 +68,46 @@ type stationReq struct {
 	TariffMode            string            `json:"tariffMode"`
 	PreAuthCents          int64             `json:"preAuthCents"`
 	MaxOverdraftCents     int64             `json:"maxOverdraftCents"`
+	ContactPhone          string            `json:"contactPhone"`
+	BusinessHours         string            `json:"businessHours"`
+	Lng                   float64           `json:"lng"`
+	Lat                   float64           `json:"lat"`
+	FreeMinutes           int               `json:"freeMinutes"`
+	MinFeeCents           int64             `json:"minFeeCents"`
+	MaxFeeCents           int64             `json:"maxFeeCents"`
 	Periods               []tariffPeriodReq `json:"periods"`
 	Status                string            `json:"status"`
 }
 
 func normalizeStation(req *stationReq) {
 	req.Name = strings.TrimSpace(req.Name)
+	req.ContactPhone = strings.TrimSpace(req.ContactPhone)
+	req.BusinessHours = strings.TrimSpace(req.BusinessHours)
+	// 免单时长：负数无意义，0 = 不免单。上限 24 小时。
+	if req.FreeMinutes < 0 {
+		req.FreeMinutes = 0
+	}
+	if req.FreeMinutes > 24*60 {
+		req.FreeMinutes = 24 * 60
+	}
+	// 起步价 / 封顶价：负数无意义；0 = 不启用。
+	if req.MinFeeCents < 0 {
+		req.MinFeeCents = 0
+	}
+	if req.MaxFeeCents < 0 {
+		req.MaxFeeCents = 0
+	}
+	// 起步价不能高于封顶价，否则两者同时生效时逻辑矛盾。
+	if req.MaxFeeCents > 0 && req.MinFeeCents > req.MaxFeeCents {
+		req.MinFeeCents = req.MaxFeeCents
+	}
+	// 经纬度合法范围：纬度 [-90, 90]，经度 [-180, 180]。
+	if req.Lng < -180 || req.Lng > 180 {
+		req.Lng = 0
+	}
+	if req.Lat < -90 || req.Lat > 90 {
+		req.Lat = 0
+	}
 	if req.DefaultStartTime == "" {
 		req.DefaultStartTime = "22:00"
 	}
@@ -114,9 +161,31 @@ func normalizeStation(req *stationReq) {
 	if req.MaxOverdraftCents > maxOverdraftCentsLimit {
 		req.MaxOverdraftCents = maxOverdraftCentsLimit
 	}
-	if req.Status == "" {
-		req.Status = "active"
-	}
+}
+
+// stationStatuses 是 stations.status 的合法取值。
+//
+// 取值域必须有白名单（P2）：此前任何字符串都能写进去，
+// 而 listStations / 业务判定（st.Status != "active" 就停用）都按字面量比较。
+// 写入一个 "Active"（大写 A）会让场站既不"是 active"（被判停用）
+// 又不是任何已知状态 —— 现场表现是「场站莫名其妙不能用了，且后台改不回来」。
+var stationStatuses = map[string]bool{
+	"active":   true,
+	"disabled": true,
+}
+
+// userStatuses 是 users.status / tenant_users.status 的合法取值。
+var userStatuses = map[string]bool{
+	"active":   true,
+	"disabled": true,
+	"inactive": true,
+}
+
+// tenantStatuses 是 tenants.status 的合法取值。
+var tenantStatuses = map[string]bool{
+	"active":    true,
+	"disabled":  true,
+	"suspended": true,
 }
 
 // maxPreAuthCents 单笔预扣金额上限（分），即 10 万元。
@@ -241,10 +310,13 @@ func (a *App) getStation(id, tenantID int64) (Station, error) {
 	var st Station
 	err := a.DB.QueryRow(`SELECT id,tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,stop_threshold_cents,
 		warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,
-		pre_auth_cents,max_overdraft_cents,status FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
+		pre_auth_cents,max_overdraft_cents,contact_phone,business_hours,lng,lat,free_minutes,min_fee_cents,max_fee_cents,status
+		FROM stations WHERE id=? AND tenant_id=?`, id, tenantID).
 		Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
 			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh,
-			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents, &st.Status)
+			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents,
+			&st.ContactPhone, &st.BusinessHours, &st.Lng, &st.Lat,
+			&st.FreeMinutes, &st.MinFeeCents, &st.MaxFeeCents, &st.Status)
 	return st, err
 }
 
@@ -253,7 +325,8 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT st.id,st.tenant_id,st.name,st.address,st.area_code,st.area_name,st.default_start_time,st.start_threshold_cents,st.stop_threshold_cents,
 		st.warn_threshold_cents,st.settlement_timeout_hours,st.price_cents_per_kwh,st.service_fee_cents_per_kwh,st.loss_percent,st.tariff_mode,
-		st.pre_auth_cents,st.max_overdraft_cents,st.status,COALESCE(t.name,'')
+		st.pre_auth_cents,st.max_overdraft_cents,st.contact_phone,st.business_hours,st.lng,st.lat,
+		st.free_minutes,st.min_fee_cents,st.max_fee_cents,st.status,COALESCE(t.name,'')
 		FROM stations st LEFT JOIN tenants t ON t.id=st.tenant_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -278,7 +351,9 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 		var tenantName string
 		if err = rows.Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
 			&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.ServiceFeeCentsPerKWh,
-			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents, &st.Status, &tenantName); err != nil {
+			&st.LossPercent, &st.TariffMode, &st.PreAuthCents, &st.MaxOverdraftCents,
+			&st.ContactPhone, &st.BusinessHours, &st.Lng, &st.Lat,
+			&st.FreeMinutes, &st.MinFeeCents, &st.MaxFeeCents, &st.Status, &tenantName); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -354,6 +429,14 @@ func (a *App) createStation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(400, "场站名称不能为空"))
 		return
 	}
+	// 新建场站：未指定状态时默认启用。
+	if req.Status == "" {
+		req.Status = "active"
+	}
+	if !stationStatuses[req.Status] {
+		writeErr(w, fail(400, "场站状态取值非法"))
+		return
+	}
 	tenantID, err := scopeTenant(r, req.TenantID)
 	if err != nil {
 		writeErr(w, err)
@@ -372,11 +455,12 @@ func (a *App) createStation(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := tx.Exec(`INSERT INTO stations(tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,
 		stop_threshold_cents,warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,tariff_mode,
-		pre_auth_cents,max_overdraft_cents,status,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
+		pre_auth_cents,max_overdraft_cents,contact_phone,business_hours,lng,lat,free_minutes,min_fee_cents,max_fee_cents,status,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime,
 		req.StartThresholdCents, req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs,
 		req.PriceCentsPerKWh, req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode,
-		req.PreAuthCents, req.MaxOverdraftCents, req.Status, now())
+		req.PreAuthCents, req.MaxOverdraftCents, req.ContactPhone, req.BusinessHours, req.Lng, req.Lat,
+		req.FreeMinutes, req.MinFeeCents, req.MaxFeeCents, req.Status, now())
 	if err != nil {
 		_ = tx.Rollback()
 		writeErr(w, err)
@@ -424,6 +508,22 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 状态取值校验 + 「未提交状态时保持原状」（P1-19）。
+	//
+	// 早期实现里 normalizeStation 会把空状态补成 "active"，
+	// 于是「编辑场站」这个动作本身就把停用的场站救活了 ——
+	// 运营停用一个场站后，有人顺手改了下地址，场站就重新接单了，
+	// 而且界面上看不出任何异常。
+	//
+	// 现在：状态为空 → 不动数据库里的状态；状态非空 → 校验白名单后写入。
+	if req.Status != "" && !stationStatuses[req.Status] {
+		writeErr(w, fail(400, "场站状态取值非法"))
+		return
+	}
+	statusArg := req.Status
+	if statusArg == "" {
+		statusArg = "-"
+	}
 	tx, err := a.DB.Begin()
 	if err != nil {
 		writeErr(w, err)
@@ -432,17 +532,25 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 	if current(r).Role == "super" {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
 			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,
-			pre_auth_cents=?,max_overdraft_cents=?,status=?
+			pre_auth_cents=?,max_overdraft_cents=?,contact_phone=?,business_hours=?,lng=?,lat=?,
+			free_minutes=?,min_fee_cents=?,max_fee_cents=?,status=CASE WHEN ?='-' THEN status ELSE ? END
 			WHERE id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents, req.Status, id)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents,
+			req.ContactPhone, req.BusinessHours, req.Lng, req.Lat,
+			req.FreeMinutes, req.MinFeeCents, req.MaxFeeCents,
+			statusArg, statusArg, id)
 	} else {
 		_, err = tx.Exec(`UPDATE stations SET name=?,address=?,area_code=?,area_name=?,default_start_time=?,start_threshold_cents=?,
 			stop_threshold_cents=?,warn_threshold_cents=?,settlement_timeout_hours=?,price_cents_per_kwh=?,service_fee_cents_per_kwh=?,loss_percent=?,tariff_mode=?,
-			pre_auth_cents=?,max_overdraft_cents=?,status=?
+			pre_auth_cents=?,max_overdraft_cents=?,contact_phone=?,business_hours=?,lng=?,lat=?,
+			free_minutes=?,min_fee_cents=?,max_fee_cents=?,status=CASE WHEN ?='-' THEN status ELSE ? END
 			WHERE id=? AND tenant_id=?`, req.Name, req.Address, req.AreaCode, req.AreaName, req.DefaultStartTime, req.StartThresholdCents,
 			req.StopThresholdCents, req.WarnThresholdCents, req.SettlementTimeoutHrs, req.PriceCentsPerKWh,
-			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents, req.Status, id, current(r).TenantID)
+			req.ServiceFeeCentsPerKWh, req.LossPercent, req.TariffMode, req.PreAuthCents, req.MaxOverdraftCents,
+			req.ContactPhone, req.BusinessHours, req.Lng, req.Lat,
+			req.FreeMinutes, req.MinFeeCents, req.MaxFeeCents,
+			statusArg, statusArg, id, current(r).TenantID)
 	}
 	if err != nil {
 		_ = tx.Rollback()
@@ -481,18 +589,23 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 }
 
 type pileReq struct {
-	TenantID      int64  `json:"tenantId"`
-	StationID     int64  `json:"stationId"`
-	DeviceNo      string `json:"deviceNo"`
-	GunCount      int    `json:"gunCount"`
-	NotifyEnabled *bool  `json:"notifyEnabled"`
+	TenantID      int64   `json:"tenantId"`
+	StationID     int64   `json:"stationId"`
+	DeviceNo      string  `json:"deviceNo"`
+	GunCount      int     `json:"gunCount"`
+	NotifyEnabled *bool   `json:"notifyEnabled"`
+	RatedPowerKw  float64 `json:"ratedPowerKw"`
+	// MaintenanceStatus 是人工标记的运维状态：normal / fault / maintenance。
+	// 空串按 normal 处理。
+	MaintenanceStatus string `json:"maintenanceStatus"`
 }
 
 func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT p.id,p.station_id,p.device_no,p.status,p.enabled,p.notify_enabled,p.last_seen_at,COALESCE(s.name,''),
-		COALESCE(t.name,''),p.tenant_id,
+		COALESCE(t.name,''),p.tenant_id,p.firmware_version,p.health,p.fault_count,p.fault_note,
+		p.maintenance_status,p.rated_power_kw,
 		(SELECT COUNT(*) FROM guns g WHERE g.pile_id=p.id) FROM piles p
 		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id WHERE 1=1`
 	args := []any{}
@@ -504,7 +617,23 @@ func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 		query += clause
 		args = append(args, kargs...)
 	}
-	query += ` ORDER BY p.id DESC`
+	// 分页：总数与当页数据分别查询，WHERE 条件保持一致。
+	countQuery := `SELECT COUNT(*) FROM piles p
+		LEFT JOIN stations s ON s.id=p.station_id LEFT JOIN tenants t ON t.id=p.tenant_id WHERE 1=1`
+	countArgs := []any{}
+	if s.Role != "super" {
+		countQuery += ` AND p.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	if clause, kargs := keywordClause(keyword, "p.device_no", "COALESCE(s.name,'')", "COALESCE(t.name,'')"); clause != "" {
+		countQuery += clause
+		countArgs = append(countArgs, kargs...)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 200, 1000)
+	query += ` ORDER BY p.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -514,18 +643,24 @@ func (a *App) listPiles(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, stationID, tenantID int64
-		var deviceNo, status, lastSeen, stationName, tenantName string
-		var gunCount int
+		var deviceNo, status, lastSeen, stationName, tenantName, firmware, faultNote string
+		var maintenance string
+		var gunCount, health, faultCount int
+		var ratedPower float64
 		var notifyEnabled, enabled int
-		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &enabled, &notifyEnabled, &lastSeen, &stationName, &tenantName, &tenantID, &gunCount); err != nil {
+		if err = rows.Scan(&id, &stationID, &deviceNo, &status, &enabled, &notifyEnabled, &lastSeen, &stationName, &tenantName,
+			&tenantID, &firmware, &health, &faultCount, &faultNote, &maintenance, &ratedPower, &gunCount); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "stationId": stationID, "deviceNo": deviceNo, "status": status,
 			"enabled": enabled == 1, "notifyEnabled": notifyEnabled == 1, "lastSeenAt": lastSeen, "stationName": stationName,
-			"tenantName": tenantName, "tenantId": tenantID, "gunCount": gunCount})
+			"tenantName": tenantName, "tenantId": tenantID, "gunCount": gunCount,
+			"firmwareVersion": firmware, "health": health, "faultCount": faultCount, "faultNote": faultNote,
+			"maintenanceStatus": maintenance, "maintenanceText": pileMaintenanceText[maintenance],
+			"ratedPowerKw": ratedPower})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
@@ -538,75 +673,29 @@ func (a *App) createPile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(400, "请选择场站"))
 		return
 	}
-	// 桩必须归属其场站所在租户：普通角色锁定本租户，超管从场站反推租户。
-	tenantID := current(r).TenantID
-	st, err := a.getStation(req.StationID, tenantID)
-	if err != nil && current(r).Role == "super" {
-		// 超管可跨租户，按场站 ID 直接查其归属租户。
-		err = a.DB.QueryRow(`SELECT id,tenant_id,name,address,area_code,area_name,default_start_time,start_threshold_cents,stop_threshold_cents,
-			warn_threshold_cents,settlement_timeout_hours,price_cents_per_kwh,status FROM stations WHERE id=?`, req.StationID).
-			Scan(&st.ID, &st.TenantID, &st.Name, &st.Address, &st.AreaCode, &st.AreaName, &st.DefaultStartTime, &st.StartThresholdCents,
-				&st.StopThresholdCents, &st.WarnThresholdCents, &st.SettlementTimeoutHrs, &st.PriceCentsPerKWh, &st.Status)
-		if err == nil {
-			tenantID = st.TenantID
-		}
-	}
-	if err != nil {
-		writeErr(w, fail(404, "场站不存在"))
-		return
-	}
 	if req.GunCount <= 0 {
 		req.GunCount = 1
 	}
 	if req.GunCount > 32 {
 		req.GunCount = 32
 	}
-	// 桩编号按场站区划码 + 全局流水生成 16 位，忽略前端传入的设备编号。
-	a.mu.Lock()
-	seq, err := a.nextPileSeq()
-	a.mu.Unlock()
+	maintenance, err := normalizeMaintenanceStatus(req.MaintenanceStatus)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	req.DeviceNo = makePileNo(st.AreaCode, seq)
-	tx, err := a.DB.Begin()
+	ratedPower, err := normalizeRatedPowerKw(req.RatedPowerKw)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	notifyFlag := 1 // 未显式传入时默认开启，兼容旧客户端
-	if req.NotifyEnabled != nil && !*req.NotifyEnabled {
-		notifyFlag = 0
-	}
-	res, err := tx.Exec(`INSERT INTO piles(tenant_id,station_id,device_no,status,notify_enabled,created_at) VALUES(?,?,?,?,?,?)`,
-		tenantID, req.StationID, req.DeviceNo, "pending", notifyFlag, now())
+	deviceNo, gunCodes, err := a.createPileInternal(current(r), req.StationID, req.GunCount, req.DeviceNo, req.NotifyEnabled, ratedPower, maintenance)
 	if err != nil {
-		tx.Rollback()
 		writeErr(w, err)
 		return
 	}
-	pileID, _ := res.LastInsertId()
-	gunCodes := make([]string, 0, req.GunCount)
-	qrTokens := make([]string, 0, req.GunCount)
-	for i := 1; i <= req.GunCount; i++ {
-		code := makeGunCode(req.DeviceNo, i)
-		token := randomHex(8)
-		if _, err = tx.Exec(`INSERT INTO guns(tenant_id,pile_id,gun_no,gun_code,qr_token,status,created_at) VALUES(?,?,?,?,?,?,?)`,
-			tenantID, pileID, i, code, token, "idle", now()); err != nil {
-			tx.Rollback()
-			writeErr(w, err)
-			return
-		}
-		gunCodes = append(gunCodes, code)
-		qrTokens = append(qrTokens, token)
-	}
-	if err = tx.Commit(); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": pileID, "deviceNo": req.DeviceNo,
-		"gunCount": req.GunCount, "gunCodes": gunCodes, "qrTokens": qrTokens})
+	writeJSON(w, http.StatusOK, map[string]any{"deviceNo": deviceNo,
+		"gunCount": req.GunCount, "gunCodes": gunCodes})
 }
 
 // pileDeviceStatuses 是 piles.status 的合法取值（设备连通状态）。
@@ -631,6 +720,11 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		// 这里仅接受历史客户端可能传来的运营态取值并做映射，避免旧前端调用直接 400。
 		Status        string `json:"status"`
 		NotifyEnabled *bool  `json:"notifyEnabled"`
+		// MaintenanceStatus 是人工标记的运维状态（normal/fault/maintenance）。
+		// 与 Status 完全解耦：设备在线不代表桩能用。
+		MaintenanceStatus *string `json:"maintenanceStatus"`
+		// RatedPowerKw 是额定功率（kW），指针以区分「不修改」与「改成 0」。
+		RatedPowerKw *float64 `json:"ratedPowerKw"`
 	}
 	if err = decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
@@ -654,7 +748,7 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Enabled == nil && req.NotifyEnabled == nil {
+	if req.Enabled == nil && req.NotifyEnabled == nil && req.MaintenanceStatus == nil && req.RatedPowerKw == nil {
 		writeErr(w, fail(400, "没有需要更新的字段"))
 		return
 	}
@@ -681,6 +775,32 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 		}
 		args = append(args, notifyArg)
 	}
+	if req.MaintenanceStatus != nil {
+		maintenance, err := normalizeMaintenanceStatus(*req.MaintenanceStatus)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if sqlTail == "" {
+			sqlTail = ` SET maintenance_status=?`
+		} else {
+			sqlTail += `,maintenance_status=?`
+		}
+		args = append(args, maintenance)
+	}
+	if req.RatedPowerKw != nil {
+		rated, err := normalizeRatedPowerKw(*req.RatedPowerKw)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if sqlTail == "" {
+			sqlTail = ` SET rated_power_kw=?`
+		} else {
+			sqlTail += `,rated_power_kw=?`
+		}
+		args = append(args, rated)
+	}
 	query := `UPDATE piles` + sqlTail + ` WHERE id=?`
 	args = append(args, id)
 	if s.Role != "super" {
@@ -694,6 +814,9 @@ func (a *App) updatePile(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		a.logf("pile %d enabled=%v by tenant=%d role=%s", id, *req.Enabled, s.TenantID, s.Role)
 	}
+	if req.MaintenanceStatus != nil {
+		a.auditRequest(r, auditSettings, "piles", "id="+itoa64(id)+" maintenance="+*req.MaintenanceStatus)
+	}
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -704,7 +827,8 @@ func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 	stationID, _ := strconv.ParseInt(r.URL.Query().Get("stationId"), 10, 64)
 	// 不返回 qr_token：二维码令牌仅运营端按需下载（/api/guns/{id}/qrcode），
 	// 普通用户拿到 token 可自行构造扫码链接，放宽了访问边界。
-	query := `SELECT g.id,g.pile_id,g.gun_no,g.gun_code,g.status,p.device_no,COALESCE(st.name,''),p.station_id,p.enabled
+	query := `SELECT g.id,g.pile_id,g.gun_no,g.gun_code,g.status,p.device_no,COALESCE(st.name,''),p.station_id,p.enabled,
+		g.device_status,g.fault_code,g.last_report_at,p.maintenance_status,p.rated_power_kw,p.health,p.firmware_version
 		FROM guns g JOIN piles p ON p.id=g.pile_id LEFT JOIN stations st ON st.id=p.station_id WHERE 1=1`
 	args := []any{}
 	if s.Role != "super" {
@@ -715,7 +839,22 @@ func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 		query += ` AND p.station_id=?`
 		args = append(args, stationID)
 	}
-	query += ` ORDER BY p.id,g.gun_no`
+	countQuery := `SELECT COUNT(*) FROM guns g JOIN piles p ON p.id=g.pile_id
+		LEFT JOIN stations st ON st.id=p.station_id WHERE 1=1`
+	countArgs := []any{}
+	if s.Role != "super" {
+		countQuery += ` AND g.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	if stationID > 0 {
+		countQuery += ` AND p.station_id=?`
+		countArgs = append(countArgs, stationID)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 500, 2000)
+	query += ` ORDER BY p.id,g.gun_no LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -725,17 +864,23 @@ func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	for rows.Next() {
 		var id, pileID, station int64
-		var status, deviceNo, stationName, gunCode string
-		var gunNo, enabled int
-		if err = rows.Scan(&id, &pileID, &gunNo, &gunCode, &status, &deviceNo, &stationName, &station, &enabled); err != nil {
+		var status, deviceNo, stationName, gunCode, deviceStatus, faultCode, lastReportAt string
+		var maintenance, firmware string
+		var gunNo, enabled, health int
+		var ratedPower float64
+		if err = rows.Scan(&id, &pileID, &gunNo, &gunCode, &status, &deviceNo, &stationName, &station, &enabled,
+			&deviceStatus, &faultCode, &lastReportAt, &maintenance, &ratedPower, &health, &firmware); err != nil {
 			writeErr(w, err)
 			return
 		}
 		out = append(out, map[string]any{"id": id, "pileId": pileID, "gunNo": gunNo, "gunCode": gunCode,
 			"status": status, "deviceNo": deviceNo, "stationName": stationName, "stationId": station,
-			"pileEnabled": enabled == 1})
+			"pileEnabled": enabled == 1,
+			"deviceStatus": deviceStatus, "faultCode": faultCode, "lastReportAt": lastReportAt,
+			"maintenanceStatus": maintenance, "maintenanceText": pileMaintenanceText[maintenance],
+			"ratedPowerKw": ratedPower, "health": health, "firmwareVersion": firmware})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 type gunInfo struct {
@@ -750,13 +895,16 @@ type gunInfo struct {
 	PileEnabled bool
 	// PileStatus 是所属桩的设备连通状态：pending 未接入 / online 在线 / offline 离线。
 	PileStatus string
+	// PileMaintenance 是所属桩的人工标记运维状态：normal / fault / maintenance。
+	// 故障与检修中的桩不接受新的充电启动。
+	PileMaintenance string
 }
 
 func (a *App) getGun(id, tenantID int64) (gunInfo, error) {
 	var g gunInfo
-	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
+	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status,p.maintenance_status FROM guns g
 		JOIN piles p ON p.id=g.pile_id WHERE g.id=? AND g.tenant_id=?`, id, tenantID).
-		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus)
+		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus, &g.PileMaintenance)
 	return g, err
 }
 
@@ -774,9 +922,9 @@ func (a *App) getGunForScope(id int64, s Session) (gunInfo, error) {
 // getGunAnyTenant 不限租户读取充电枪（仅供超管使用）。
 func (a *App) getGunAnyTenant(id int64) (gunInfo, error) {
 	var g gunInfo
-	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
+	err := a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status,p.maintenance_status FROM guns g
 		JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, id).
-		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus)
+		Scan(&g.ID, &g.TenantID, &g.GunNo, &g.GunCode, &g.Status, &g.DeviceNo, &g.StationID, &g.PileEnabled, &g.PileStatus, &g.PileMaintenance)
 	return g, err
 }
 

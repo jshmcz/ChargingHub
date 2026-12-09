@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func TestScenarioSettleDelayBlocksRefund(t *testing.T) {
 
 	// 模拟 0x3B 落库：订单转 pending_settle，枪释放
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	_, _ = e.db.Exec(`UPDATE guns SET status='idle' WHERE id=?`, e.gunID)
 
 	// 关键：此时用户想退款 —— 应当被「存在未关闭的订单」拦住。
@@ -66,7 +67,7 @@ func TestScenarioPendingSettleShouldSettlePromptly(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	_, _ = e.db.Exec(`UPDATE guns SET status='idle' WHERE id=?`, e.gunID)
 
 	// 跑一轮调度器，订单应已结算
@@ -94,7 +95,7 @@ func TestScenarioStopChargeThenSettle(t *testing.T) {
 	orderID := e.lastOrderID()
 	// 模拟停止前最后一次遥测：8 度电
 	_, _ = e.db.Exec(`UPDATE orders SET energy_wh=8000,last_report_at=? WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 
 	code, d := e.stopCharge(e.gunID)
 	if code != http.StatusOK {
@@ -135,11 +136,11 @@ func TestScenarioStopChargeSettleAfterTimeout(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET energy_wh=8000,last_report_at=? WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	e.stopCharge(e.gunID)
 
 	// 结束时间设在等待窗口（30 分钟）之前
-	old := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	old := clock.Format2(clock.Now().Add(-time.Hour))
 	_, _ = e.db.Exec(`UPDATE orders SET end_at=? WHERE id=?`, old, orderID)
 
 	e.app.schedulerTick()
@@ -221,7 +222,7 @@ func TestScenarioStationDisabledDuringCharge(t *testing.T) {
 	// 充电中场站被停用
 	_, _ = e.db.Exec(`UPDATE stations SET status='disabled' WHERE id=1`)
 	// 桩随后失联
-	old := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	old := clock.Format2(clock.Now().Add(-time.Hour))
 	_, _ = e.db.Exec(`UPDATE orders SET start_at=?,last_report_at='' WHERE id=?`, old, orderID)
 	_, _ = e.db.Exec(`UPDATE piles SET status='offline' WHERE id=1`)
 
@@ -242,7 +243,7 @@ func TestScenarioZeroEnergySettle(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=0 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 
 	if err := e.app.settleOrder(orderID); err != nil {
 		t.Fatalf("0 电量结算不应报错: %v", err)
@@ -354,7 +355,7 @@ func TestScenarioMultipleChargesSameUserDifferentGuns(t *testing.T) {
 	e.assertAllInvariants("多单并发")
 
 	// 全部结算
-	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000`, time.Now().Format(time.RFC3339))
+	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000`, clock.NowString())
 	for _, id := range []int64{e.lastOrderID(), 2, 1} {
 		_ = e.app.settleOrder(id)
 	}
@@ -384,9 +385,9 @@ func TestScenarioSettleTwiceDifferentOrdersSameAmount(t *testing.T) {
 	o2 := e.lastOrderID()
 
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), o1)
+		clock.NowString(), o1)
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=20000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), o2)
+		clock.NowString(), o2)
 
 	if err := e.app.settleOrder(o1); err != nil {
 		t.Fatalf("settle o1: %v", err)
@@ -411,7 +412,7 @@ func TestScenarioRefundAfterSettleAndRecharge(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	if err := e.app.settleOrder(orderID); err != nil {
 		t.Fatalf("settle: %v", err)
 	}
@@ -475,7 +476,7 @@ func TestScenarioUserCannotChargeOnOthersGun(t *testing.T) {
 	_, _ = e.db.Exec(`INSERT INTO tenants(id,name,status,created_at) VALUES(2,'租户2','active','2026-12-08T00:00:00Z')`)
 	_, _ = e.db.Exec(`INSERT INTO piles(id,tenant_id,station_id,device_no,status,enabled,notify_enabled,last_seen_at,created_at)
 		VALUES(2,2,2,'32068400000002','online',1,1,?,?)`,
-		time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339))
+		clock.NowString(), clock.NowString())
 	_, _ = e.db.Exec(`INSERT INTO guns(id,tenant_id,pile_id,gun_no,gun_code,qr_token,status,created_at)
 		VALUES(9,2,2,1,'G9','T9','idle','2026-12-08T00:00:00Z')`)
 
@@ -501,7 +502,7 @@ func TestScenarioStopOthersChargeForbidden(t *testing.T) {
 		VALUES(2,2,2,'user','active','2026-12-08T00:00:00Z')`)
 	_, _ = e.db.Exec(`INSERT INTO piles(id,tenant_id,station_id,device_no,status,enabled,notify_enabled,last_seen_at,created_at)
 		VALUES(2,2,2,'32068400000002','online',1,1,?,?)`,
-		time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339))
+		clock.NowString(), clock.NowString())
 	_, _ = e.db.Exec(`INSERT INTO guns(id,tenant_id,pile_id,gun_no,gun_code,qr_token,status,created_at)
 		VALUES(9,2,2,1,'G9','T9','idle','2026-12-08T00:00:00Z')`)
 	_, _ = e.db.Exec(`INSERT INTO orders(tenant_id,station_id,gun_id,tenant_user_id,status,start_at,created_at)
@@ -540,7 +541,7 @@ func TestScenarioSettleOrderWithNoWallet(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	// 删掉钱包
 	_, _ = e.db.Exec(`DELETE FROM wallets WHERE id=1`)
 
@@ -565,7 +566,7 @@ func TestScenarioLedgerBalanceAfterChain(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=5000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	_ = e.app.settleOrder(orderID)
 
 	rows, err := e.db.Query(`SELECT amount_cents,balance_after FROM wallet_ledgers
@@ -636,7 +637,7 @@ func TestScenarioSuperAdminCanOperateAcrossTenants(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 
 	// 超管手动结算 → 应成功
 	code, d := e.call(e.superSession, http.MethodPost, fmt.Sprintf("/api/orders/%d/settle", orderID), "")
@@ -652,7 +653,7 @@ func TestScenarioSuperAdminCanOperateAcrossTenants(t *testing.T) {
 	_, _ = e.db.Exec(`INSERT INTO tenants(id,name,status,created_at) VALUES(2,'租户2','active','2026-12-08T00:00:00Z')`)
 	_, _ = e.db.Exec(`INSERT INTO piles(id,tenant_id,station_id,device_no,status,enabled,notify_enabled,last_seen_at,created_at)
 		VALUES(2,2,2,'32068400000002','online',1,1,?,?)`,
-		time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339))
+		clock.NowString(), clock.NowString())
 	_, _ = e.db.Exec(`INSERT INTO guns(id,tenant_id,pile_id,gun_no,gun_code,qr_token,status,created_at)
 		VALUES(9,2,2,1,'G9','T9','charging','2026-12-08T00:00:00Z')`)
 	_, _ = e.db.Exec(`INSERT INTO orders(tenant_id,station_id,gun_id,tenant_user_id,status,start_at,created_at)

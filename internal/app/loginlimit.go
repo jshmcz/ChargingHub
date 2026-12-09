@@ -3,6 +3,7 @@ package app
 import (
 	"database/sql"
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net"
 	"net/http"
 	"strings"
@@ -210,7 +211,7 @@ func (a *App) recordLoginFailure(loginKey, ip string) {
 		lockedUntil := ""
 		if failCount >= maxFails {
 			until := now.Add(time.Duration(lockMinutes) * time.Minute)
-			lockedUntil = until.Format(time.RFC3339)
+			lockedUntil = clock.Format2(until)
 		}
 		if err == sql.ErrNoRows {
 			_, _ = a.DB.Exec(`INSERT INTO login_attempts(scope,scope_key,fail_count,first_fail_at,last_fail_at,locked_until,updated_at)

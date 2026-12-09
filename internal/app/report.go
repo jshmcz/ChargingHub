@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,22 +31,21 @@ func reportRange(r *http.Request) (string, string, error) {
 	q := r.URL.Query()
 	from := strings.TrimSpace(q.Get("from"))
 	to := strings.TrimSpace(q.Get("to"))
-	loc := time.FixedZone("CST", 8*3600)
 	start, end := "", ""
 	if from != "" {
-		t, err := time.ParseInLocation("2006-01-02", from, loc)
+		v, err := clock.ParseBusinessDate(from)
 		if err != nil {
 			return "", "", fail(400, "from 必须是 YYYY-MM-DD 格式")
 		}
-		start = t.Format(time.RFC3339)
+		start = v
 	}
 	if to != "" {
-		t, err := time.ParseInLocation("2006-01-02", to, loc)
+		v, err := clock.BusinessDateEnd(to)
 		if err != nil {
 			return "", "", fail(400, "to 必须是 YYYY-MM-DD 格式")
 		}
-		// 结束日含当天：+1 天取零点。
-		end = t.AddDate(0, 0, 1).Format(time.RFC3339)
+		// 结束日含当天：边界取次日零点。
+		end = v
 	}
 	return start, end, nil
 }
@@ -64,10 +64,11 @@ func (a *App) tenantScopeClause(s Session, column string) (string, []any) {
 // 因此指标不再随数据量增长而失真。
 func (a *App) dashboardStats(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	loc := time.FixedZone("CST", 8*3600)
-	now := time.Now().In(loc)
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).Format(time.RFC3339)
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc).Format(time.RFC3339)
+	// 「今天/本月」按业务时区（东八区）切分，再转成 UTC 存储串去比较。
+	// 早期这里直接用本地时区拼 RFC3339 边界，而订单存的是带偏移的时间戳，
+	// 两边偏移不一致时字符串比较会错出 8 小时。
+	todayStart := clock.Format2(clock.BusinessDayStart(clock.Now()))
+	monthStart := clock.Format2(clock.BusinessMonthStart(clock.Now()))
 
 	// 租户过滤：超管看全部，租户管理员看本租户，普通用户只看自己。
 	orderScope := ""
@@ -146,7 +147,7 @@ func (a *App) dashboardStats(w http.ResponseWriter, r *http.Request) {
 		Scan(&balance, &frozen, &walletUsers)
 
 	// 近 30 天收入趋势
-	trendStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -29).Format(time.RFC3339)
+	trendStart := clock.Format2(clock.BusinessDayStart(clock.Now()).AddDate(0, 0, -29))
 	trend := make([]map[string]any, 0)
 	trendRows, err := a.DB.Query(`SELECT substr(start_at,1,10) d, COUNT(*), COALESCE(SUM(amount_cents),0), COALESCE(SUM(energy_wh),0)
 		FROM orders WHERE start_at>=?`+orderScope+` GROUP BY d ORDER BY d`, append([]any{trendStart}, orderArgs...)...)
@@ -224,9 +225,9 @@ func (a *App) reconciliationReport(w http.ResponseWriter, r *http.Request) {
 	// 注意：DB 连接池只有 1 个连接，必须先把结果集读完并关闭，
 	// 才能发起下一条查询 —— 在 rows.Next() 循环里嵌套 QueryRow 会死锁。
 	type reconRow struct {
-		tenantID, tuID, uid          int64
-		name, phone                  string
-		recharge, refund, consume    int64
+		tenantID, tuID, uid       int64
+		name, phone               string
+		recharge, refund, consume int64
 	}
 	var scanned []reconRow
 	for rows.Next() {
@@ -324,9 +325,9 @@ func (a *App) ordersReport(w http.ResponseWriter, r *http.Request) {
 	}
 	// 同上：连接池只有 1 个连接，先读完并关闭结果集，再做补充查询。
 	type reportRow struct {
-		key                        string
-		cnt, wh, amt, ef, sf       int64
-		settled, charging          int64
+		key                  string
+		cnt, wh, amt, ef, sf int64
+		settled, charging    int64
 	}
 	var scanned []reportRow
 	for rows.Next() {
@@ -367,25 +368,54 @@ func (a *App) ordersReport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"groupBy": groupBy, "label": keyLabel, "rows": out})
 }
 
+// exportMaxRows 是单次 CSV 导出的最大行数（不含表头）。
+//
+// 没有上限的话，导出「全年订单」会在一次请求里把几百万行拼进内存，
+// 直接把进程撑爆。超出部分被丢弃并在日志里留痕 ——
+// 对账场景应当按时间段分段导出，而不是一次性拉全量。
+const exportMaxRows = 200000
+
 // csvWriter 负责输出带 BOM 的 CSV。
 //
 // BOM 是必须的：没有它，Excel 打开中文 CSV 会按本地编码解析，全是乱码。
+//
+// 为什么要流式写而不是全部缓存到内存：
+// 导出没有条数上限（用户可能导出整年的订单），
+// 一次性拼进 strings.Builder 会在几百万行时把进程内存吃光 ——
+// 一个导出按钮就能把整台机器拖垮。
 type csvWriter struct {
 	w    http.ResponseWriter
 	buf  strings.Builder
 	rows int
+	// maxRows 是单次导出的行数上限（不含表头）。0 表示不限制。
+	maxRows int
+	// truncated 表示因为超出上限而提前结束。
+	truncated bool
 }
 
 func newCSVWriter(w http.ResponseWriter, filename string) *csvWriter {
+	return newCSVWriterLimit(w, filename, 0)
+}
+
+// newCSVWriterLimit 建立一个带行数上限的 CSV 输出。
+func newCSVWriterLimit(w http.ResponseWriter, filename string, maxRows int) *csvWriter {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
 	// Excel 需要 BOM 才知道这是 UTF-8。
-	w.Write([]byte{0xEF, 0xBB, 0xBF})
-	return &csvWriter{w: w}
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	return &csvWriter{w: w, maxRows: maxRows}
 }
 
-// write 写一行。
+// write 写一行。达到上限后不再累积，由 truncated 标记。
 func (c *csvWriter) write(fields ...string) {
+	if c.maxRows > 0 && c.rows >= c.maxRows {
+		c.truncated = true
+		return
+	}
+	// 缓冲区到一定大小就落盘，避免一次性占用大量内存。
+	if c.buf.Len() >= 64*1024 {
+		c.flush()
+	}
 	for i, f := range fields {
 		if i > 0 {
 			c.buf.WriteByte(',')
@@ -398,20 +428,31 @@ func (c *csvWriter) write(fields ...string) {
 
 // flush 输出内容。
 func (c *csvWriter) flush() {
+	if c.buf.Len() == 0 {
+		return
+	}
 	_, _ = c.w.Write([]byte(c.buf.String()))
+	c.buf.Reset()
 }
 
 // csvField 转义单个字段。
 //
 // 除了标准的引号转义，还要防 CSV 注入：Excel 会把以 = + - @ 开头的单元格
 // 当成公式执行。运营导出后点一下就可能在本机执行任意命令。
+//
+// 关键细节：**必须先去掉前导空白再判断**。
+// 早期实现只看 s[0]，于是 " =cmd|'/C calc'!A0" 这种带前导空格的
+// 载荷能绕过去 —— Excel 打开时会自己把前导空格去掉再当公式执行。
 func csvField(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
-	if s != "" {
-		switch s[0] {
+	// 去前导空白（含制表符）后再判定公式前缀。
+	trimmed := strings.TrimLeft(s, " \t")
+	if trimmed != "" {
+		switch trimmed[0] {
 		case '=', '+', '-', '@', '\t':
+			// 用单引号前缀把单元格降级为文本。
 			s = "'" + s
 		}
 	}
@@ -419,6 +460,25 @@ func csvField(s string) string {
 		s = `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
 	return s
+}
+
+// exportTimeText 把库里的 UTC 时间戳转成**本地时间**文本。
+//
+// 为什么必须转：库里统一存 UTC（`2026-01-01T03:37:08Z`），
+// 而运营看的是本地时间。直接导出 UTC 字符串，
+// 一笔 11:37 的订单在表里显示成 03:37 ——
+// 运营会以为系统算错了时间，导出件也就失去了对账价值。
+//
+// 无法解析的值原样返回（历史脏数据不能被静默改成空）。
+func exportTimeText(s string) string {
+	if s == "" {
+		return ""
+	}
+	t, err := clock.Parse(s)
+	if err != nil {
+		return s
+	}
+	return t.In(clock.Location()).Format("2006-01-02 15:04:05")
 }
 
 // exportOrders 导出订单明细 CSV。
@@ -448,10 +508,11 @@ func (a *App) exportOrders(w http.ResponseWriter, r *http.Request) {
 		args = append(args, end)
 	}
 	q := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,o.energy_fee_cents,
-		o.service_fee_cents,COALESCE(st.name,''),COALESCE(g.gun_code,''),COALESCE(u.name,''),COALESCE(u.phone,''),o.trade_no
+		o.service_fee_cents,COALESCE(st.name,''),COALESCE(g.gun_code,''),COALESCE(p.device_no,''),
+		COALESCE(u.name,''),COALESCE(u.phone,''),o.trade_no,o.pile_amount_cents
 		FROM orders o JOIN stations st ON st.id=o.station_id
 		JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
-		LEFT JOIN guns g ON g.id=o.gun_id` + where + ` ORDER BY o.id`
+		LEFT JOIN guns g ON g.id=o.gun_id LEFT JOIN piles p ON p.id=g.pile_id` + where + ` ORDER BY o.id`
 	rows, err := a.DB.Query(q, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -459,21 +520,32 @@ func (a *App) exportOrders(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	c := newCSVWriter(w, "orders-"+time.Now().Format("20060102-150405")+".csv")
+	c := newCSVWriterLimit(w, "orders-"+time.Now().Format("20060102-150405")+".csv", exportMaxRows)
 	c.write("订单号", "状态", "开始时间", "结束时间", "结算时间", "电量(Wh)", "金额(元)", "电费(元)", "服务费(元)",
-		"场站", "枪号", "用户姓名", "手机号", "交易流水号")
+		"场站", "桩编号", "枪号", "用户姓名", "手机号", "交易流水号", "桩端金额(元)", "与桩端差额(元)")
 	for rows.Next() {
-		var id, wh, amt, ef, sf int64
-		var status, startAt, endAt, settleAt, station, gunCode, name, phone, tradeNo string
-		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &wh, &amt, &ef, &sf, &station, &gunCode, &name, &phone, &tradeNo); err != nil {
+		var id, wh, amt, ef, sf, pileAmt int64
+		var status, startAt, endAt, settleAt, station, gunCode, deviceNo, name, phone, tradeNo string
+		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &wh, &amt, &ef, &sf, &station, &gunCode,
+			&deviceNo, &name, &phone, &tradeNo, &pileAmt); err != nil {
 			writeErr(w, err)
 			return
 		}
-		c.write(strconv.FormatInt(id, 10), orderStatusText(status), startAt, endAt, settleAt,
+		// 桩端金额（0x3B 上报）= 0 表示桩端从未上报终值，
+		// 这时不该算出「平台比桩端多收 35 元」这种假差额。
+		diff := ""
+		if pileAmt > 0 {
+			diff = yuanText(amt - pileAmt)
+		}
+		c.write(strconv.FormatInt(id, 10), orderStatusText(status),
+			exportTimeText(startAt), exportTimeText(endAt), exportTimeText(settleAt),
 			strconv.FormatInt(wh, 10), yuanText(amt), yuanText(ef), yuanText(sf),
-			station, gunCode, name, phone, tradeNo)
+			station, deviceNo, gunCode, name, phone, tradeNo, yuanText(pileAmt), diff)
 	}
 	c.flush()
+	if c.truncated {
+		appLog.Printf("export orders truncated at %d rows", exportMaxRows)
+	}
 }
 
 // exportLedgers 导出资金流水 CSV。
@@ -502,7 +574,7 @@ func (a *App) exportLedgers(w http.ResponseWriter, r *http.Request) {
 		where += " AND l.created_at<?"
 		args = append(args, end)
 	}
-	q := `SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,
+	q := `SELECT l.id,l.tenant_id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,
 		COALESCE(u.name,''),COALESCE(u.phone,''),COALESCE(op.name,''),COALESCE(op.phone,'')
 		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN users op ON op.id=l.operator_id` + where + ` ORDER BY l.id`
@@ -513,18 +585,21 @@ func (a *App) exportLedgers(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	c := newCSVWriter(w, "ledgers-"+time.Now().Format("20060102-150405")+".csv")
-	c.write("流水号", "类型", "金额(元)", "变动后余额(元)", "方式", "凭证号", "备注", "幂等单号", "时间",
+	c := newCSVWriterLimit(w, "ledgers-"+time.Now().Format("20060102-150405")+".csv", exportMaxRows)
+	// 租户ID 必须带上：超管导出的是全租户流水，
+	// 没有租户列就没法按租户拆账。
+	c.write("流水号", "租户ID", "类型", "金额(元)", "变动后余额(元)", "方式", "凭证号", "备注", "幂等单号", "时间",
 		"用户姓名", "手机号", "经办人", "经办人手机号")
 	for rows.Next() {
-		var id, amt, after int64
+		var id, tenantID, amt, after int64
 		var kind, method, voucher, remark, bizNo, createdAt, name, phone, opName, opPhone string
-		if err = rows.Scan(&id, &kind, &amt, &after, &method, &voucher, &remark, &bizNo, &createdAt, &name, &phone, &opName, &opPhone); err != nil {
+		if err = rows.Scan(&id, &tenantID, &kind, &amt, &after, &method, &voucher, &remark, &bizNo, &createdAt, &name, &phone, &opName, &opPhone); err != nil {
 			writeErr(w, err)
 			return
 		}
-		c.write(strconv.FormatInt(id, 10), ledgerKindText(kind), yuanText(amt), yuanText(after),
-			method, voucher, remark, bizNo, createdAt, name, phone, opName, opPhone)
+		c.write(strconv.FormatInt(id, 10), strconv.FormatInt(tenantID, 10), ledgerKindText(kind),
+			yuanText(amt), yuanText(after),
+			method, voucher, remark, bizNo, exportTimeText(createdAt), name, phone, opName, opPhone)
 	}
 	c.flush()
 }
@@ -580,7 +655,7 @@ func (a *App) exportReconciliation(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
-	c := newCSVWriter(w, "reconciliation-"+time.Now().Format("20060102-150405")+".csv")
+	c := newCSVWriterLimit(w, "reconciliation-"+time.Now().Format("20060102-150405")+".csv", exportMaxRows)
 	c.write("租户ID", "用户ID", "姓名", "手机号", "充值合计(元)", "退款合计(元)", "消费合计(元)",
 		"流水推导余额(元)", "实际余额(元)", "冻结(元)", "差额(元)")
 	for _, r := range scanned {

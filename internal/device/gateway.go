@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"io"
 	"log"
 	"net"
@@ -26,10 +27,35 @@ type Gateway struct {
 	log   *log.Logger
 	// liveConns 当前已建立的桩连接数，用于连接数上限保护。
 	liveConns int32
+	// dev14Col 表示 piles 表是否存在 device_no14 物化列。
+	// 该列由应用层迁移创建；若网关先于迁移启动（极少见，或运维手工建库），
+	// 这里回退到旧的 substr() 写法，保证设备接入不会因为缺列而全线中断。
+	dev14Col bool
 }
 
 func NewGateway(db *sql.DB) *Gateway {
-	return &Gateway{DB: db, conns: map[string]*devConn{}, log: log.New(os.Stdout, "[device] ", log.LstdFlags)}
+	g := &Gateway{DB: db, conns: map[string]*devConn{}, log: log.New(os.Stdout, "[device] ", log.LstdFlags)}
+	g.dev14Col = columnExists(db, "piles", "device_no14")
+	if !g.dev14Col {
+		g.log.Printf("piles.device_no14 missing, falling back to substr() matching (run migrations to enable index)")
+	}
+	return g
+}
+
+// columnExists 检查表是否包含指定列。
+func columnExists(db *sql.DB, table, col string) bool {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil && name == col {
+			return true
+		}
+	}
+	return false
 }
 
 // devConn 封装一条已建立的桩连接。
@@ -192,18 +218,44 @@ func (g *Gateway) boundToPile(dc *devConn, deviceNo string, cmd byte) bool {
 }
 
 // resolvePile 用 14 位 BCD 桩编号查库。兼容历史 16 位桩编号（取其低 14 位）。
+//
+// 早期实现是：
+//
+//	SELECT device_no FROM piles WHERE device_no=? OR substr(device_no,-14)=? LIMIT 1
+//
+// substr() 是对列做函数调用，SQLite 无法使用索引 → 每来一帧心跳
+// （桩端约 10 秒一次）就全表扫一遍 piles。桩数量上百后，
+// 网关的查询会把单连接 SQLite 池占满，API 全面卡顿。
+//
+// 现在 piles.device_no14 是物化列（由触发器自动维护）并建了索引，
+// 这里做两次等值匹配，都能走索引。
 func (g *Gateway) resolvePile(no string) (string, error) {
 	if no == "" {
 		return "", errors.New("invalid BCD device number")
 	}
 	var deviceNo string
-	// 新桩 14 位直接匹配；历史 14~16 位桩号按低 14 位匹配。
+	if g.dev14Col {
+		// 新桩 14 位直接匹配；历史 14~16 位桩号按低 14 位匹配（走 device_no14 索引）。
+		err := g.DB.QueryRow(`SELECT device_no FROM piles WHERE device_no=? OR device_no14=? LIMIT 1`, no, no).Scan(&deviceNo)
+		return deviceNo, err
+	}
+	// 回退路径：device_no14 列不存在（网关先于迁移启动）时用旧写法。
 	err := g.DB.QueryRow(`SELECT device_no FROM piles WHERE device_no=? OR substr(device_no,-14)=? LIMIT 1`, no, no).Scan(&deviceNo)
 	return deviceNo, err
 }
 
 // handleLogin 0x01 -> 0x02。登录成功消息体：桩编号 7B + 结果 1B(0x00 成功)。
 // 登录同时把连接与桩号绑定，后续交易帧必须使用同一桩号。
+//
+// 0x01 登录帧的完整布局（协议 5.2）：
+//
+//	桩编号(7) + 桩类型(1) + 枪数(1) + 协议版本(1) + 程序版本(8 ASCII) +
+//	网络类型(1) + SIM(10) + 运营商(1)
+//
+// 早期实现只取了桩编号，后面的桩类型/枪数/协议版本/程序版本全部丢弃。
+// 结果是「哪台固件、几把枪、什么协议版本」在平台侧无从查证，
+// 现场排查「某批次桩连不上」时只能让客户拍照片。
+// 这里把协议版本与程序版本落库到 piles.firmware_version。
 func (g *Gateway) handleLogin(dc *devConn, f Frame) {
 	no := f.DeviceNo
 	body := noToBCD(no, 7)
@@ -220,7 +272,10 @@ func (g *Gateway) handleLogin(dc *devConn, f Frame) {
 		_ = dc.conn.Close()
 		return
 	}
-	_, _ = g.DB.Exec(`UPDATE piles SET status='online',last_seen_at=? WHERE device_no=?`, nowStr(), deviceNo)
+	fw, protoVer, gunCount := parseLoginMeta(f.Body)
+	_, _ = g.DB.Exec(`UPDATE piles SET status='online',last_seen_at=?,
+		firmware_version=CASE WHEN ?<>'' THEN ? ELSE firmware_version END WHERE device_no=?`,
+		nowStr(), fw, fw, deviceNo)
 	dc.deviceNo = deviceNo
 	g.mu.Lock()
 	// 同一桩重连时，关闭旧连接，避免旧连接继续持有已失效的状态。
@@ -230,8 +285,23 @@ func (g *Gateway) handleLogin(dc *devConn, f Frame) {
 	g.conns[deviceNo] = dc
 	g.mu.Unlock()
 	_ = dc.write(0x02, f.Seq, append(append([]byte(nil), body...), 0x00))
-	g.log.Printf("pile %s logged in from %s", deviceNo, dc.conn.RemoteAddr())
+	g.log.Printf("pile %s logged in from %s (protocol=0x%02X firmware=%q guns=%d)",
+		deviceNo, dc.conn.RemoteAddr(), protoVer, fw, gunCount)
 	g.flushPending(deviceNo)
+}
+
+// parseLoginMeta 解析 0x01 登录帧里的桩类型/枪数/协议版本/程序版本。
+//
+// 布局：桩编号(7) + 桩类型(1) + 枪数(1) + 协议版本(1) + 程序版本(8 ASCII)。
+// 程序版本字段可能是空格结尾的 ASCII（如 "V1.6.03 "），这里去掉尾部空白。
+func parseLoginMeta(body []byte) (firmware string, protoVer byte, gunCount int) {
+	if len(body) < 18 {
+		return "", 0, 0
+	}
+	gunCount = int(body[8])
+	protoVer = body[9]
+	firmware = strings.TrimSpace(string(body[10:18]))
+	return firmware, protoVer, gunCount
 }
 
 // handleHeartbeat 0x03 -> 0x04。消息体：桩编号 7B + 枪号 1B + 枪状态 1B。
@@ -363,7 +433,7 @@ func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int, allowSettled bool
 	args := []any{}
 	if allowSettled {
 		where = `(status IN ('charging','pending_settle') OR (status='settled' AND end_at<>'' AND end_at>=?))`
-		args = append(args, time.Now().Add(-settledMatchWindow).Format(time.RFC3339))
+		args = append(args, clock.Format2(clock.Now().Add(-settledMatchWindow)))
 	}
 	args = append(args, gunID)
 	rows, err := g.DB.Query(`SELECT id,gun_id,energy_wh,start_at,trade_no,status FROM orders
@@ -426,13 +496,15 @@ func (g *Gateway) matchOrder(flow, deviceNo string, gunNo int, allowSettled bool
 // 输出电压2B + 输出电流2B + 枪线温度1B + 枪线编码8B + SOC1B + 电池温度1B +
 // 累计充电时间2B + 剩余时间2B + 充电度数4B(0.0001度) + 计损充电度数4B +
 // 已充金额4B + 硬件故障2B = 60 字节。
+//
+// 字段偏移见 fields.go 的 tel* 常量。
 func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 	b := f.Body
-	if len(b) < 60 {
+	if len(b) < telemetryBodyLen {
 		return
 	}
 	// 0x13 的桩号位于流水号之后（偏移 16），不是帧首，不能用 f.DeviceNo。
-	reportNo := bcdToNo(b[16:23])
+	reportNo := bcdToNo(b[txFlowLen : txFlowLen+txPileLen])
 	deviceNo, err := g.resolvePile(reportNo)
 	if err != nil {
 		return
@@ -444,21 +516,21 @@ func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 		g.log.Printf("telemetry rejected: pile %s != connection pile %s", deviceNo, dc.deviceNo)
 		return
 	}
-	gunNo := byteFromBCD(b[23])
+	gunNo := byteFromBCD(b[telGunOff])
 	if gunNo <= 0 {
 		// 枪号非法（0 或非法 BCD）。这里必须拒收而不是改写成 1 号枪 ——
 		// 改写会把本枪的电量记到 1 号枪的订单上，造成张冠李戴的计费错误。
-		g.log.Printf("telemetry rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[23])
+		g.log.Printf("telemetry rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[telGunOff])
 		return
 	}
-	flow := bcdToNo(b[0:16])
+	flow := bcdToNo(b[txFlowOff : txFlowOff+txFlowLen])
 	order, err := g.matchOrder(flow, deviceNo, gunNo, false)
 	if err != nil {
 		g.log.Printf("telemetry rejected: no matching order (pile=%s gun=%d flow=%q): %v", deviceNo, gunNo, flow, err)
 		return
 	}
 	// 表计电量（kWh×10000）转 Wh：0.0001 kWh = 0.1 Wh。损耗由平台统一计算，不用桩端计损值。
-	energyWh := int64(leUint32(b[46:50]) / 10)
+	energyWh := int64(leUint32(b[telEnergyOff:telEnergyOff+4]) / 10)
 	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
 		g.log.Printf("telemetry rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
 		return
@@ -468,18 +540,71 @@ func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 	_, _ = g.DB.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`, order.ID, at, energyWh)
 	// 其余诊断字段早期全部丢弃，现场无法判断桩端为何停充、SOC 与电流是否正常。
 	// 这里解析并记录到日志，供与桩端对账与故障排查使用。
-	gunStatus := b[24]
-	plugged := b[26]
-	voltage := leUint16(b[27:29])
-	current := leUint16(b[29:31])
-	soc := b[40]
-	fault := leUint16(b[58:60])
-	paidAmount := leUint32(b[54:58])
-	if fault != 0 || gunStatus != 0x01 {
+	gunStatus := b[telStatusOff]
+	plugged := b[telPlugOff]
+	voltage := leUint16(b[telVoltOff : telVoltOff+2])
+	current := leUint16(b[telCurrentOff : telCurrentOff+2])
+	soc := b[telSOCOff]
+	fault := leUint16(b[telFaultOff : telFaultOff+2])
+	paidAmount := leUint32(b[telPaidOff : telPaidOff+4])
+
+	// 枪状态与故障码落库（B 段：枪状态接设备上报）。
+	//
+	// 早期这些字段只写日志，导致：
+	//   - 运维在后台看到的枪状态永远是平台自己记的 idle/charging，
+	//     桩端明明报了「枪故障/离线/未插好」，后台却显示正常；
+	//   - 故障码丢失，现场只能靠翻容器日志找那行 diag。
+	// 现在把桩端原始状态字节与故障码写进 guns 表，
+	// 同时把故障码记到订单上（便于事后按单统计哪把枪爱坏）。
+	g.recordGunTelemetry(deviceNo, gunNo, gunStatus, fault, at)
+	if fault != 0 {
+		_, _ = g.DB.Exec(`UPDATE orders SET gun_fault_code=? WHERE id=? AND gun_fault_code=''`,
+			hexByte(byte(fault&0xFF)), order.ID)
+	}
+
+	if fault != 0 || gunStatus != gunStatusCharging {
 		// 状态非「充电中」或存在硬件故障位时才记录，正常高频上报不刷日志。
 		g.log.Printf("telemetry diag: order=%d pile=%s gun=%d status=0x%02X plug=0x%02X "+
 			"volt=%dV curr=%dA soc=%d%% paid=%d fault=0x%04X",
 			order.ID, deviceNo, gunNo, gunStatus, plugged, voltage, current, soc, paidAmount, fault)
+	}
+}
+
+// recordGunTelemetry 把桩端上报的枪状态与故障码写入 guns / piles。
+//
+// 枪状态字节的语义由桩固件定义，平台不猜 —— 只做原样留痕。
+// 故障码非 0 时同时累加桩的故障次数并扣减健康度，
+// 让「哪台桩在反复报错」在桩列表里一眼可见。
+//
+// 业务状态（guns.status）同步为 fault：
+// 早期枪状态只有 idle/charging 两态，桩端报了硬件故障，
+// 后台仍显示「正常充电」，运维根本不知道这把枪已经坏了。
+// 这里把故障显式反映到业务状态上。
+func (g *Gateway) recordGunTelemetry(deviceNo string, gunNo int, gunStatus byte, fault uint16, at string) {
+	// 业务状态：有故障 → fault；桩端报非充电状态 → idle；否则保持不变
+	// （保持不变是因为枪是否「在充电」由订单决定，桩端一帧心跳不该推翻它）。
+	bizStatus := ""
+	switch {
+	case fault != 0:
+		bizStatus = "fault"
+	case gunStatus != gunStatusCharging:
+		bizStatus = "idle"
+	}
+	if _, err := g.DB.Exec(`UPDATE guns SET device_status=?,fault_code=?,last_report_at=?,
+		status=CASE WHEN ?<>'' THEN ? ELSE status END
+		WHERE id=(SELECT g.id FROM guns g JOIN piles p ON p.id=g.pile_id
+			WHERE p.device_no=? AND g.gun_no=?)`,
+		hexByte(gunStatus), hexByte(byte(fault&0xFF)), at,
+		bizStatus, bizStatus, deviceNo, gunNo); err != nil {
+		g.log.Printf("record gun telemetry for %s gun %d failed: %v", deviceNo, gunNo, err)
+	}
+	if fault == 0 {
+		return
+	}
+	// 桩健康度：每次故障扣 5 分，下限 0。健康度恢复到 100 需要运维确认后手动重置。
+	if _, err := g.DB.Exec(`UPDATE piles SET fault_count=fault_count+1,health=MAX(0,health-5),
+		fault_note=? WHERE device_no=?`, "枪"+strconv.Itoa(gunNo)+" 故障码 "+hexByte(byte(fault&0xFF)), deviceNo); err != nil {
+		g.log.Printf("record pile fault for %s failed: %v", deviceNo, err)
 	}
 }
 
@@ -497,15 +622,15 @@ func (g *Gateway) handleTelemetry(dc *devConn, f Frame) {
 // 也不能「回成功但平台没记录」——那会让这笔充电凭空消失。
 func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 	b := f.Body
-	if len(b) < 158 {
+	if len(b) < txBodyMin {
 		return
 	}
 	ack := func(result byte) {
-		body := append(append([]byte(nil), b[:16]...), result)
+		body := append(append([]byte(nil), b[:txFlowLen]...), result)
 		g.reply(dc, f, 0x40, body)
 	}
 	// 0x3B 的桩号在流水号之后（偏移 16），不是帧首，不能用 f.DeviceNo。
-	reportNo := bcdToNo(b[16:23])
+	reportNo := bcdToNo(b[txFlowLen : txFlowLen+txPileLen])
 	deviceNo, err := g.resolvePile(reportNo)
 	if err != nil {
 		g.log.Printf("transaction rejected: unknown pile %q", reportNo)
@@ -517,13 +642,13 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		ack(0x01)
 		return
 	}
-	gunNo := byteFromBCD(b[23])
+	gunNo := byteFromBCD(b[txGunOff])
 	if gunNo <= 0 {
-		g.log.Printf("transaction rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[23])
+		g.log.Printf("transaction rejected: invalid gun number (pile=%s raw=0x%02X)", deviceNo, b[txGunOff])
 		ack(0x01)
 		return
 	}
-	flow := bcdToNo(b[0:16])
+	flow := bcdToNo(b[txFlowOff : txFlowOff+txFlowLen])
 	// allowSettled=true：桩端恢复联网后会补送离线期间保存的交易记录（协议 5.1），
 	// 此时订单往往已被结算超时流程结掉，必须能匹配上，否则账单永久滞留。
 	order, err := g.matchOrder(flow, deviceNo, gunNo, true)
@@ -532,7 +657,7 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		ack(0x01)
 		return
 	}
-	energyWh := int64(leUint32(b[112:116]) / 10) // 表计总电量；损耗由平台统一计算
+	energyWh := int64(leUint32(b[txTotalEnergy:txTotalEnergy+4]) / 10) // 表计总电量；损耗由平台统一计算
 	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
 		g.log.Printf("transaction rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
 		ack(0x01)
@@ -608,13 +733,24 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 	ack(0x00)
 	// 桩端上报的消费金额、交易标识、停止原因早期全部丢弃，
 	// 现场出现「桩屏金额与平台账单不一致」时没有任何可比对的数据。
-	// 这里解析出来记入日志，供人工对账。金额单位按协议为 0.0001 元。
-	pileAmount := leUint32(b[120:124])
-	tradeFlag := b[141]
-	stopReason := b[149]
+	// 这里解析出来**落库**（orders.pile_amount_cents / stop_reason），
+	// 供人工对账；金额单位按协议为 0.0001 元。
+	pileAmount := leUint32(b[txAmountOff : txAmountOff+4])
+	tradeFlag := b[txTradeFlag]
+	stopReason := b[txStopReason]
+	// 桩端金额（0.0001 元）转分：0.0001 元 = 0.01 分。
+	pileAmountCents := int64(pileAmount / 100)
+	if _, uerr := g.DB.Exec(`UPDATE orders SET pile_amount_cents=?,stop_reason=? WHERE id=?`,
+		pileAmountCents, stopReasonText(stopReason), order.ID); uerr != nil {
+		// 这里不能因为落库失败就拒收账单：账单的电量已经落库了，
+		// 回 0x01 会让桩端重传 3 次然后放弃，用户被少计费。
+		// 金额只用于对账，不是结算依据，丢了不影响钱。
+		g.log.Printf("transaction amount persist failed for order %d: %v", order.ID, uerr)
+	}
 	g.log.Printf("transaction accepted: order=%d pile=%s gun=%d energy=%dWh "+
-		"pileAmount=%d(0.0001元) tradeFlag=0x%02X stopReason=0x%02X",
-		order.ID, deviceNo, gunNo, energyWh, pileAmount, tradeFlag, stopReason)
+		"pileAmount=%d(0.0001元) tradeFlag=0x%02X(%s) stopReason=0x%02X(%s)",
+		order.ID, deviceNo, gunNo, energyWh, pileAmount, tradeFlag, tradeFlagText(tradeFlag),
+		stopReason, stopReasonText(stopReason))
 }
 
 // recordAnomaly 记录「平台账面与桩端上报不一致」的异常，供人工对账。
@@ -975,7 +1111,7 @@ func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 	}
 	res, err := g.DB.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,trade_no,status,created_at,expires_at)
 		VALUES(?,?,?,?,?,?,?,?)`, deviceNo, gunCode, strings.ToUpper(command), payload, tradeNo, "pending", nowStr(),
-		time.Now().Add(commandTTL(command)).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(commandTTL(command))))
 	if err != nil {
 		g.log.Printf("record command %s for %s failed: %v", command, deviceNo, err)
 		return false
@@ -995,6 +1131,32 @@ func (g *Gateway) SendCommand(deviceNo, gunCode, command, payload string) bool {
 		// 指令已落库且状态仍是 pending，桩端下次登录时由 flushPending 补发。
 	}
 	return false
+}
+
+// accountBalanceCents 返回启机用户的**可用**余额（分），供 0x34 启机命令下发。
+//
+// 0x34 的「账户余额」字段早期恒为 0：桩屏上用户余额显示 0.00 元，
+// 用户投诉「平台有余额、桩屏显示没钱」，而平台侧余额其实完全正常。
+//
+// 协议要求下发的余额单位是 0.0001 元，即 1 分 = 100 个单位。
+// 这里下发「账面余额 - 已冻结」：冻结部分已经被别的在充订单预扣走，
+// 下发账面余额会让桩屏显示用户有余额、实际却充不了电。
+//
+// 查不到订单或钱包时返回 0（与早期行为一致，桩端据 0 余额会拒绝启动，
+// 这是安全的方向：宁可不启动，也不让用户以为能充却充不了）。
+func (g *Gateway) accountBalanceCents(orderID int64) uint32 {
+	if orderID <= 0 {
+		return 0
+	}
+	var cents int64
+	err := g.DB.QueryRow(`SELECT w.balance_cents - w.frozen_cents
+		FROM orders o JOIN wallets w ON w.tenant_id=o.tenant_id AND w.tenant_user_id=o.tenant_user_id
+		WHERE o.id=?`, orderID).Scan(&cents)
+	if err != nil || cents < 0 {
+		return 0
+	}
+	// 分 → 0.0001 元：1 分 = 100 单位。
+	return uint32(cents * 100)
 }
 
 func (g *Gateway) commandBody(deviceNo, gunCode, command, payload string, seq uint16) ([]byte, error) {
@@ -1019,7 +1181,7 @@ func (g *Gateway) commandBody(deviceNo, gunCode, command, payload string, seq ui
 		body = append(body, bcdByte(gunNo))
 		body = append(body, make([]byte, 8)...) // 逻辑卡号（平台用户无卡，置零）
 		body = append(body, make([]byte, 8)...) // 物理卡号
-		body = append(body, putLE32(0)...)      // 账户余额由平台侧钱包控制，不依赖桩端
+		body = append(body, putLE32(g.accountBalanceCents(orderID))...)
 		return body, nil
 	case "STOP":
 		return append(append([]byte(nil), bcd...), bcdByte(gunNo)), nil
@@ -1087,6 +1249,11 @@ func (g *Gateway) Logf(format string, args ...any) {
 	g.log.Printf(fmt.Sprintf(format, args...))
 }
 
+// nowStr 返回当前时刻的落库字符串。
+//
+// 与 app 层同一套时间基准（internal/clock）：UTC + 固定 Z 格式。
+// 早期这里用 time.Now().Format(time.RFC3339)，会带上运行环境的本地时区，
+// 与 app 层写入的字符串格式不一致 —— 跨时区比较时字典序不等于时间序。
 func nowStr() string {
-	return time.Now().Format(time.RFC3339)
+	return clock.NowString()
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"crypto/tls"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"mime"
 	"net"
 	"net/http"
@@ -296,7 +297,7 @@ func (a *App) sendNotify(job notifyJob) {
 
 func (a *App) markNotify(id int64, status, errText string) {
 	_, _ = a.DB.Exec(`UPDATE notifications SET status=?,error=?,sent_at=? WHERE id=?`,
-		status, errText, time.Now().Format(time.RFC3339), id)
+		status, errText, clock.NowString(), id)
 }
 
 // sanitizeMailHeader 去掉邮件头里的 CR/LF 与控制字符，防止邮件头注入。

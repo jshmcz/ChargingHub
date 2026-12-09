@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"strconv"
 	"time"
@@ -68,6 +69,12 @@ func (a *App) createReservation(w http.ResponseWriter, r *http.Request) {
 	}
 	if !g.PileEnabled {
 		writeErr(w, fail(409, "该充电桩已停用，无法预约"))
+		return
+	}
+	// 故障/检修中的桩不接受新预约：预约到点会自动启动充电并预扣，
+	// 约到一台坏桩上等于让用户白等一晚。
+	if reason := pileUnavailableReason(g.PileMaintenance); reason != "" {
+		writeErr(w, fail(409, reason))
 		return
 	}
 	a.mu.Lock()
@@ -221,6 +228,13 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(409, "该充电桩已停用，无法启动充电"))
 		return
 	}
+	// 人工标记为故障/检修中的桩一律不接受新的充电启动。
+	// 设备在线不代表桩能用：枪线接、计费板故障这类问题设备侧完全看不出来，
+	// 只有现场知道。让用户在故障桩上扫码充电，产生的必然是一笔要退款的订单。
+	if reason := pileUnavailableReason(g.PileMaintenance); reason != "" {
+		writeErr(w, fail(409, reason))
+		return
+	}
 	// 离线桩不得启动：0x34 启机指令会先落库等桩上线后补发，
 	// 桩若几小时后才恢复联网，就会在用户早已离开的车位上凭空开充并扣费。
 	// 即使指令带有效期兜底，也不该让用户面对一个「可能几小时后才生效」的启动。
@@ -238,7 +252,13 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	// 指令下发必须发生在解锁之后（SendCommand 内含 TCP 写，桩端不读会卡 10 秒）。
+	// 用 defer 保证所有 return 分支都能正确解锁并补发指令。
+	var pending *pendingSend
+	defer func() {
+		a.mu.Unlock()
+		a.sendPending(pending)
+	}()
 	if a.gunBusy(g.ID, 0) {
 		writeErr(w, fail(409, "该充电枪已被预约或正在充电"))
 		return
@@ -263,9 +283,8 @@ func (a *App) startCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = a.DB.Exec(`UPDATE guns SET status='charging' WHERE id=?`, g.ID)
-	if a.Sender != nil {
-		a.Sender.SendCommand(g.DeviceNo, g.GunCode, "START", strconv.FormatInt(orderID, 10))
-	}
+	pending = &pendingSend{deviceNo: g.DeviceNo, gunCode: g.GunCode, command: "START",
+		payload: strconv.FormatInt(orderID, 10)}
 	writeJSON(w, http.StatusOK, map[string]any{"id": orderID, "orderId": orderID, "status": "charging"})
 	a.enqueueNotify(s.TenantID, a.userIDOfTenantUser(tuID), "charge_started", "充电已启动", "场站「"+st.Name+"」充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。", g.ID)
 }
@@ -288,7 +307,12 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	// 停机指令同样挪到解锁后下发（SendCommand 内含 TCP 写，最长 10 秒）。
+	var pending *pendingSend
+	defer func() {
+		a.mu.Unlock()
+		a.sendPending(pending)
+	}()
 	var orderID, tuID, orderTenant int64
 	err = a.DB.QueryRow(`SELECT id,tenant_user_id,tenant_id FROM orders WHERE gun_id=? AND status='charging' ORDER BY id DESC LIMIT 1`, g.ID).
 		Scan(&orderID, &tuID, &orderTenant)
@@ -300,9 +324,8 @@ func (a *App) stopCharge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, fail(403, "不能停止他人的充电"))
 		return
 	}
-	if a.Sender != nil {
-		a.Sender.SendCommand(g.DeviceNo, g.GunCode, "STOP", strconv.FormatInt(orderID, 10))
-	}
+	pending = &pendingSend{deviceNo: g.DeviceNo, gunCode: g.GunCode, command: "STOP",
+		payload: strconv.FormatInt(orderID, 10)}
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
 	a.releaseGun(g.ID)
 	// 通知发给订单所属租户（超管代为停止时 s.TenantID 恒为 0，发给租户 0 等于没发）。
@@ -360,7 +383,31 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 		query += clause
 		args = append(args, kargs...)
 	}
-	query += ` ORDER BY o.id DESC LIMIT 500`
+	// 分页：总数与当页数据分别查询，WHERE 条件保持一致。
+	countQuery := `SELECT COUNT(*)
+		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
+	countArgs := []any{}
+	if s.Role != "super" {
+		countQuery += ` AND o.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	if s.Role == "user" {
+		countQuery += ` AND o.tenant_user_id=?`
+		countArgs = append(countArgs, s.TenantUserID)
+	} else if userID > 0 {
+		countQuery += ` AND u.id=?`
+		countArgs = append(countArgs, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		countQuery += clause
+		countArgs = append(countArgs, kargs...)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 200, 1000)
+	query += ` ORDER BY o.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -405,7 +452,7 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			// 定位当前订单，取不到 gunId 就永远找不到订单，按钮恒为禁用。
 			"gunId": gunID, "stationId": stationID, "gunCode": gunCode})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
@@ -457,14 +504,15 @@ func (a *App) settleOrder(orderID int64) error {
 	var tenantID, tuID, stationID, energyWh, gunID int64
 	var snapshotRaw string
 	var stationOverdraft int64
+	var startAt, endAt string
 	// 费率取订单的快照（建单瞬间冻结），而不是场站当前值：
 	// 充电期间改价会追溯影响进行中的订单。
 	//
 	// 老订单没有快照（空串），回退到场站当前费率，保持向后兼容。
 	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
-		o.tariff_snapshot,COALESCE(s.max_overdraft_cents,0)
+		o.tariff_snapshot,COALESCE(s.max_overdraft_cents,0),o.start_at,o.end_at
 		FROM orders o LEFT JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &snapshotRaw, &stationOverdraft)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &snapshotRaw, &stationOverdraft, &startAt, &endAt)
 	if err != nil {
 		return err
 	}
@@ -486,6 +534,13 @@ func (a *App) settleOrder(orderID int64) error {
 	if err != nil {
 		return err
 	}
+	// 场站级计费规则（免单时长 / 起步价 / 封顶价）。
+	//
+	// 规则同样取自快照：运营在充电期间调免单时长或封顶价，
+	// 不应追溯影响已经开始的订单（与电价快照同一条铁律）。
+	// 时长取 end_at - start_at；异常路径下 end_at 为空 → 时长未知（0），
+	// 此时免单时长无法折算，其余规则（起步/封顶）照常生效。
+	applyFeeRules(&bd, feeRulesFromSnapshot(snap), orderDurationMinutes(startAt, endAt))
 	amount := bd.EnergyFeeCents + bd.ServiceFeeCents
 	detail := detailJSON(bd)
 
@@ -506,6 +561,12 @@ func (a *App) settleOrder(orderID int64) error {
 		a.markSettleRetry(orderID)
 		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d)",
 			orderID, -after, limit, balance, amount)
+		// 透支超限意味着这笔钱收不回来、用户的钱被套住，
+		// 运营必须能感知并介入（充值、放宽透支额度或人工核销）。
+		a.raiseAlert(tenantID, alertLevelError, "settle_overdraft", "订单结算透支超限",
+			"订单 "+strconv.FormatInt(orderID, 10)+" 结算金额 "+moneyText(amount)+
+				" 超过钱包透支上限 "+moneyText(limit)+"，当前余额 "+moneyText(balance)+
+				"，订单已转为待结算并进入重试队列，请及时处理。", "")
 		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, amount)
 	}
 	// 结算幂等单号。服务端生成，客户端无法占用这个命名空间
@@ -591,19 +652,36 @@ func (a *App) settleOrder(orderID int64) error {
 func (a *App) RunScheduler(stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	// 数据清理每天跑一次（审计日志保留 180 天）。
+	//
+	// 为什么不在每轮 10 秒的 tick 里做：DELETE 是全表扫描 + 写放大，
+	// 每 10 秒跑一次纯属浪费 IO；而每天一次足以把审计表控制在合理规模。
+	cleanupTicker := time.NewTicker(24 * time.Hour)
+	defer cleanupTicker.Stop()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
 			a.schedulerTick()
+		case <-cleanupTicker.C:
+			a.cleanupAuditLogs()
 		}
 	}
 }
 
 func (a *App) schedulerTick() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	// 设备指令下发统一挪到解锁之后：SendCommand 内含 TCP 写（最长 10 秒超时），
+	// 在锁内调用会让一台不在线的桩把所有写操作堵住。
+	// 这里先收集本轮要下发的指令，函数返回前再统一发出。
+	var deviceSends []*pendingSend
+	defer func() {
+		a.mu.Unlock()
+		for _, p := range deviceSends {
+			a.sendPending(p)
+		}
+	}()
 
 	a.markOfflinePiles()
 
@@ -645,7 +723,7 @@ func (a *App) schedulerTick() {
 				continue
 			}
 			next := nextStartTime(st.DefaultStartTime)
-			_, _ = a.DB.Exec(`UPDATE reservations SET start_at=?,postpone_count=postpone_count+1 WHERE id=?`, next.Format(time.RFC3339), d.id)
+			_, _ = a.DB.Exec(`UPDATE reservations SET start_at=?,postpone_count=postpone_count+1 WHERE id=?`, clock.Format2(next), d.id)
 			continue
 		}
 		// 余额判定按可用余额（账面余额 - 已冻结），
@@ -659,8 +737,8 @@ func (a *App) schedulerTick() {
 			continue
 		}
 		var gun gunInfo
-		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status FROM guns g
-			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID, &gun.PileEnabled, &gun.PileStatus); err != nil {
+		if err = a.DB.QueryRow(`SELECT g.id,g.tenant_id,g.gun_no,g.gun_code,g.status,p.device_no,p.station_id,p.enabled,p.status,p.maintenance_status FROM guns g
+			JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, d.gid).Scan(&gun.ID, &gun.TenantID, &gun.GunNo, &gun.GunCode, &gun.Status, &gun.DeviceNo, &gun.StationID, &gun.PileEnabled, &gun.PileStatus, &gun.PileMaintenance); err != nil {
 			a.closeReservation(d.id, "failed")
 			continue
 		}
@@ -670,6 +748,14 @@ func (a *App) schedulerTick() {
 			a.closeReservation(d.id, "failed")
 			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
 				"该充电桩已停用，预约已取消，请重新选择其他场站。", d.gid)
+			continue
+		}
+		// 桩被标记为故障/检修：预约自动启动同样要拦，
+		// 否则用户在坏桩上「预约成功」却自动开充出一笔要退款的订单。
+		if reason := pileUnavailableReason(gun.PileMaintenance); reason != "" {
+			a.closeReservation(d.id, "failed")
+			a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "reservation_failed", "预约启动失败",
+				reason+"，预约已取消，请重新选择其他场站。", d.gid)
 			continue
 		}
 		// 桩当前离线：启机指令会等桩上线后补发，用户多半已经离开车位。
@@ -690,9 +776,8 @@ func (a *App) schedulerTick() {
 		}
 		_, _ = a.DB.Exec(`UPDATE reservations SET status='active',started_at=? WHERE id=?`, now(), d.id)
 		_, _ = a.DB.Exec(`UPDATE guns SET status='charging' WHERE id=?`, d.gid)
-		if a.Sender != nil {
-			a.Sender.SendCommand(gun.DeviceNo, gun.GunCode, "START", strconv.FormatInt(orderID, 10))
-		}
+		deviceSends = append(deviceSends, &pendingSend{deviceNo: gun.DeviceNo, gunCode: gun.GunCode,
+			command: "START", payload: strconv.FormatInt(orderID, 10)})
 		a.enqueueNotify(d.tid, a.userIDOfTenantUser(d.tu), "charge_started", "预约充电已启动",
 			"场站「"+st.Name+"」预约充电已启动，订单号 "+strconv.FormatInt(orderID, 10)+"。", d.gid)
 	}
@@ -724,7 +809,9 @@ func (a *App) schedulerTick() {
 			continue
 		}
 		if wb.Available < v.stop {
-			a.stopOrderByScheduler(v.id, v.gid, "可用余额低于断电阈值，已自动停止")
+			if p := a.stopOrderByScheduler(v.id, v.gid, "可用余额低于断电阈值，已自动停止"); p != nil {
+				deviceSends = append(deviceSends, p)
+			}
 			continue
 		}
 		if wb.Available < v.warn {
@@ -820,7 +907,7 @@ func (a *App) markSettleRetry(orderID int64) {
 		delay = 30 * time.Minute
 	}
 	_, _ = a.DB.Exec(`UPDATE orders SET settle_attempts=?,settle_retry_at=? WHERE id=?`,
-		attempts, time.Now().Add(delay).Format(time.RFC3339), orderID)
+		attempts, clock.Format2(clock.Now().Add(delay)), orderID)
 }
 
 // settleWaitMinutes 返回「等待桩端终值」的窗口（分钟）。
@@ -836,17 +923,18 @@ func (a *App) closeReservation(id int64, status string) {
 	_, _ = a.DB.Exec(`UPDATE reservations SET status=?,closed_at=? WHERE id=?`, status, now(), id)
 }
 
-func (a *App) stopOrderByScheduler(orderID, gunID int64, reason string) {
+// stopOrderByScheduler 调度器自动停止一笔订单（余额低于断电阈值等）。
+// 返回待下发的停机指令，由调用方在**释放 a.mu 之后**发出。
+func (a *App) stopOrderByScheduler(orderID, gunID int64, reason string) *pendingSend {
 	var tuID, tid int64
 	_ = a.DB.QueryRow(`SELECT tenant_user_id,tenant_id FROM orders WHERE id=?`, orderID).Scan(&tuID, &tid)
 	var deviceNo, gunCode string
 	_ = a.DB.QueryRow(`SELECT p.device_no,g.gun_code FROM guns g JOIN piles p ON p.id=g.pile_id WHERE g.id=?`, gunID).Scan(&deviceNo, &gunCode)
-	if a.Sender != nil {
-		a.Sender.SendCommand(deviceNo, gunCode, "STOP", strconv.FormatInt(orderID, 10))
-	}
 	_, _ = a.DB.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`, now(), orderID)
 	a.releaseGun(gunID)
 	a.enqueueNotify(tid, a.userIDOfTenantUser(tuID), "auto_stopped", "充电已自动停止", reason+"，订单 "+strconv.FormatInt(orderID, 10)+" 待结算。", gunID)
+	return &pendingSend{deviceNo: deviceNo, gunCode: gunCode, command: "STOP",
+		payload: strconv.FormatInt(orderID, 10)}
 }
 
 // staleChargingFallbackMinutes 是配置缺失时的兜底看门狗时限（分钟）。
@@ -874,7 +962,7 @@ func (a *App) reapStaleChargingOrders() {
 	if limitMin <= 0 {
 		limitMin = staleChargingFallbackMinutes
 	}
-	cutoff := time.Now().Add(-time.Duration(limitMin) * time.Minute)
+	cutoff := clock.Now().Add(-time.Duration(limitMin) * time.Minute)
 
 	rows, err := a.DB.Query(`SELECT o.id,o.tenant_id,o.gun_id,o.tenant_user_id,o.start_at,o.last_report_at,o.energy_wh,
 		COALESCE(p.status,''),COALESCE(p.device_no,'')
@@ -885,8 +973,8 @@ func (a *App) reapStaleChargingOrders() {
 	}
 	type stale struct {
 		id, tid, gid, tu, wh int64
-		startAt, lastAt       string
-		pileStatus, deviceNo  string
+		startAt, lastAt      string
+		pileStatus, deviceNo string
 	}
 	var list []stale
 	for rows.Next() {

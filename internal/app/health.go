@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/jshmcz/ChargingHub/internal/clock"
 )
 
 // contextWithTimeout 给请求派生一个带超时的 context。
@@ -19,6 +21,11 @@ func contextWithTimeout(r *http.Request, d time.Duration) (context.Context, cont
 //
 // 注意：DB 是单连接池（SetMaxOpenConns(1)），探针本身会占用那唯一一条连接，
 // 因此这里用一个很短的 Ping 超时，避免高频探针把业务请求饿死。
+//
+// 脱敏（P2「healthz 脱敏」）：早期把 err.Error() 直接写进响应体，
+// 而 SQLite 的错误文本里带磁盘路径（"unable to open database file: /vol1/.../charginghub.db"），
+// 等于对外公开了部署目录结构。这里只回「ok / error」，
+// 详细原因写进日志。
 func (a *App) healthz(w http.ResponseWriter, r *http.Request) {
 	type result struct {
 		Status  string `json:"status"`
@@ -26,13 +33,15 @@ func (a *App) healthz(w http.ResponseWriter, r *http.Request) {
 		Version string `json:"version"`
 		Time    string `json:"time"`
 	}
-	out := result{Status: "ok", DB: "ok", Version: a.Cfg.Version, Time: time.Now().Format(time.RFC3339)}
+	out := result{Status: "ok", DB: "ok", Version: a.Cfg.Version, Time: clock.NowString()}
 
 	ctx, cancel := contextWithTimeout(r, 2*time.Second)
 	defer cancel()
 	if err := a.DB.PingContext(ctx); err != nil {
 		out.Status = "degraded"
-		out.DB = "error: " + err.Error()
+		out.DB = "error"
+		// 详细原因只进日志，不进响应体。
+		appLog.Printf("healthz: database ping failed: %v", err)
 		writeJSON(w, http.StatusServiceUnavailable, out)
 		return
 	}

@@ -60,7 +60,32 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 		query += clause
 		args = append(args, kargs...)
 	}
-	query += ` ORDER BY w.id DESC`
+	// 分页：总数与当页数据分别查询，WHERE 条件保持一致。
+	countQuery := `SELECT COUNT(*)
+		FROM wallets w JOIN tenant_users tu ON tu.id=w.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN tenants t ON t.id=w.tenant_id WHERE 1=1`
+	countArgs := []any{}
+	if s.Role != "super" {
+		countQuery += ` AND w.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	if s.Role == "user" {
+		countQuery += ` AND w.tenant_user_id=?`
+		countArgs = append(countArgs, s.TenantUserID)
+	}
+	if userID > 0 {
+		countQuery += ` AND u.id=?`
+		countArgs = append(countArgs, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		countQuery += clause
+		countArgs = append(countArgs, kargs...)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 200, 1000)
+	query += ` ORDER BY w.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -79,7 +104,7 @@ func (a *App) listWallets(w http.ResponseWriter, r *http.Request) {
 			"balanceCents": balance, "frozenCents": frozen, "availableCents": balance - frozen,
 			"status": status, "phone": phone, "name": name, "tenantName": tenantName})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +132,31 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 		query += clause
 		args = append(args, kargs...)
 	}
-	query += ` ORDER BY l.id DESC LIMIT 500`
+	countQuery := `SELECT COUNT(*)
+		FROM wallet_ledgers l JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id
+		LEFT JOIN users op ON op.id=l.operator_id WHERE 1=1`
+	countArgs := []any{}
+	if s.Role != "super" {
+		countQuery += ` AND l.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	if s.Role == "user" {
+		countQuery += ` AND l.tenant_user_id=?`
+		countArgs = append(countArgs, s.TenantUserID)
+	}
+	if userID > 0 {
+		countQuery += ` AND u.id=?`
+		countArgs = append(countArgs, userID)
+	}
+	if clause, kargs := keywordClause(keyword, "u.name", "u.phone"); clause != "" {
+		countQuery += clause
+		countArgs = append(countArgs, kargs...)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 200, 1000)
+	query += ` ORDER BY l.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -129,7 +178,7 @@ func (a *App) listLedgers(w http.ResponseWriter, r *http.Request) {
 			"phone": phone, "name": name, "userId": userID,
 			"operatorId": operatorID, "operatorName": operatorName, "operatorPhone": operatorPhone})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) myWallet(w http.ResponseWriter, r *http.Request) {
@@ -172,11 +221,17 @@ func (a *App) myWallets(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 	s := current(r)
-	rows, err := a.DB.Query(`SELECT l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,
+	// 分页：个人流水也可能很多（高频充电用户一天几十条）。
+	limit, offset := pageParams(r, 100, 500)
+	total := countRows(a.DB, `SELECT COUNT(*) FROM wallet_ledgers l
+		JOIN tenant_users tu ON tu.id=l.tenant_user_id
+		WHERE l.tenant_id=? AND l.tenant_user_id=?`, s.TenantID, s.TenantUserID)
+	rows, err := a.DB.Query(`SELECT l.id,l.kind,l.amount_cents,l.balance_after,l.method,l.voucher_no,l.remark,l.biz_no,l.created_at,
 		COALESCE(l.operator_id,0),COALESCE(op.name,''),COALESCE(op.phone,''),COALESCE(u.name,''),COALESCE(u.phone,'')
 		FROM wallet_ledgers l LEFT JOIN users op ON op.id=l.operator_id
 		JOIN tenant_users tu ON tu.id=l.tenant_user_id JOIN users u ON u.id=tu.user_id
-		WHERE l.tenant_id=? AND l.tenant_user_id=? ORDER BY l.id DESC LIMIT 200`, s.TenantID, s.TenantUserID)
+		WHERE l.tenant_id=? AND l.tenant_user_id=? ORDER BY l.id DESC LIMIT ? OFFSET ?`,
+		s.TenantID, s.TenantUserID, limit, offset)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -184,19 +239,23 @@ func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var kind, method, voucher, remark, bizNo, created, operatorName, operatorPhone, name, phone string
+		var id, kind2 int64
+		var method, voucher, remark, bizNo, created, operatorName, operatorPhone, name, phone string
 		var amount, after, operatorID int64
-		if err = rows.Scan(&kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created,
+		if err = rows.Scan(&id, &kind2, &amount, &after, &method, &voucher, &remark, &bizNo, &created,
 			&operatorID, &operatorName, &operatorPhone, &name, &phone); err != nil {
 			writeErr(w, err)
 			return
 		}
-		out = append(out, map[string]any{"kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
+		kind := kind2
+		// id 是流水主键。早期个人流水接口不返回它，
+		// 前端拿不到唯一标识，只能按索引去重 —— 分页后同一条流水会重复出现。
+		out = append(out, map[string]any{"id": id, "kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
 			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created,
 			"name": name, "phone": phone,
 			"operatorId": operatorID, "operatorName": operatorName, "operatorPhone": operatorPhone})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) recharge(w http.ResponseWriter, r *http.Request) {
@@ -362,6 +421,8 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 	writeJSON(w, http.StatusOK, map[string]any{"balanceCents": after, "bizNo": bizNo})
 	a.logf("wallet %s tenant=%d user=%d amount=%d balance=%d->%d bizNo=%s operator=%d",
 		kind, tenantID, req.UserID, amount, balance, after, bizNo, s.UserID)
+	a.auditRequest(r, auditWallet, "wallet:"+itoa64(wid),
+		"kind="+kind+" amount="+itoa64(amount)+" bizNo="+bizNo+" balance="+itoa64(balance)+"->"+itoa64(after))
 
 	var subject string
 	if kind == "recharge" {
@@ -389,7 +450,11 @@ func (a *App) normalizeBizNo(kind string, tenantID int64, raw string) (string, e
 		if kind == "refund" {
 			prefix = "RF"
 		}
-		return prefix + randomHex(12), nil
+		suffix := randomHex(12)
+		if suffix == "" {
+			return "", fail(500, "随机数生成失败，请稍后重试")
+		}
+		return prefix + suffix, nil
 	}
 	if len(raw) > 64 || !safeBizToken(raw) {
 		return "", fail(400, "幂等单号只能包含字母、数字、下划线或短横线，且不超过 64 位")

@@ -2,6 +2,7 @@ package app
 
 import (
 	"database/sql"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,13 +31,13 @@ func TestReapStaleChargingOrders(t *testing.T) {
 	db := newWatchdogTestDB(t)
 	defer db.Close()
 	// 订单 1 小时前下单，之后再无上报
-	old := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	old := clock.Format2(clock.Now().Add(-time.Hour))
 	seedOrder(t, db, 41, 1, 1, 1, 1, 5000, "charging")
 	_, _ = db.Exec(`UPDATE orders SET start_at=?,last_report_at='' WHERE id=41`, old)
 	// 另一个订单 1 分钟前还在上报 → 不得被收口
 	seedOrder(t, db, 42, 1, 1, 1, 1, 5000, "charging")
 	_, _ = db.Exec(`UPDATE orders SET start_at=?,last_report_at=? WHERE id=42`,
-		old, time.Now().Format(time.RFC3339))
+		old, clock.NowString())
 
 	a := &App{DB: db, Cfg: config.Config{ChargeStaleMinutes: 30}}
 	a.reapStaleChargingOrders()
@@ -71,9 +72,9 @@ func TestReapStaleChargingOrders(t *testing.T) {
 func TestReapStaleChargingOrdersRespectsFreshReport(t *testing.T) {
 	db := newWatchdogTestDB(t)
 	defer db.Close()
-	old := time.Now().Add(-10 * time.Hour).Format(time.RFC3339)
+	old := clock.Format2(clock.Now().Add(-10 * time.Hour))
 	seedOrder(t, db, 43, 1, 1, 1, 1, 5000, "charging")
-	_, _ = db.Exec(`UPDATE orders SET start_at=?,last_report_at=? WHERE id=43`, old, time.Now().Format(time.RFC3339))
+	_, _ = db.Exec(`UPDATE orders SET start_at=?,last_report_at=? WHERE id=43`, old, clock.NowString())
 
 	a := &App{DB: db, Cfg: config.Config{ChargeStaleMinutes: 30}}
 	a.reapStaleChargingOrders()

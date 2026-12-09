@@ -19,8 +19,8 @@ func newSecurityTestDB(t *testing.T) *sql.DB {
 	}
 	db.SetMaxOpenConns(1)
 	for _, ddl := range []string{
-		`CREATE TABLE users(id INTEGER PRIMARY KEY, phone TEXT, email TEXT, name TEXT, role TEXT, status TEXT, created_at TEXT)`,
-		`CREATE TABLE tenant_users(id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, role TEXT, status TEXT)`,
+		`CREATE TABLE users(id INTEGER PRIMARY KEY, phone TEXT, email TEXT, name TEXT, role TEXT, status TEXT, self_registered INTEGER NOT NULL DEFAULT 0, created_at TEXT)`,
+		`CREATE TABLE tenant_users(id INTEGER PRIMARY KEY, tenant_id INTEGER, user_id INTEGER, role TEXT, status TEXT, created_at TEXT DEFAULT '')`,
 		`CREATE TABLE sessions(token TEXT PRIMARY KEY, user_id INTEGER, tenant_id INTEGER, tenant_user_id INTEGER, role TEXT, device_id TEXT, ip TEXT, ua TEXT, expires_at TEXT, last_active TEXT)`,
 		`CREATE TABLE tenants(id INTEGER PRIMARY KEY, name TEXT, status TEXT, created_at TEXT)`,
 		`CREATE TABLE wallet_ledgers(id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, wallet_id INTEGER NOT NULL,
@@ -28,7 +28,7 @@ func newSecurityTestDB(t *testing.T) *sql.DB {
 			method TEXT NOT NULL DEFAULT '', voucher_no TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '',
 			operator_id INTEGER NOT NULL DEFAULT 0, biz_no TEXT NOT NULL, created_at TEXT NOT NULL,
 			UNIQUE(tenant_id, biz_no))`,
-		`CREATE TABLE stations(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, address TEXT, area_code TEXT, area_name TEXT, default_start_time TEXT, start_threshold_cents INTEGER, stop_threshold_cents INTEGER, warn_threshold_cents INTEGER, settlement_timeout_hours INTEGER, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, loss_percent REAL, tariff_mode TEXT, pre_auth_cents INTEGER NOT NULL DEFAULT 0, max_overdraft_cents INTEGER NOT NULL DEFAULT 0, status TEXT, created_at TEXT)`,
+		`CREATE TABLE stations(id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT, address TEXT, area_code TEXT, area_name TEXT, default_start_time TEXT, start_threshold_cents INTEGER, stop_threshold_cents INTEGER, warn_threshold_cents INTEGER, settlement_timeout_hours INTEGER, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, loss_percent REAL, tariff_mode TEXT, pre_auth_cents INTEGER NOT NULL DEFAULT 0, max_overdraft_cents INTEGER NOT NULL DEFAULT 0, status TEXT, contact_phone TEXT NOT NULL DEFAULT '', business_hours TEXT NOT NULL DEFAULT '', lng REAL NOT NULL DEFAULT 0, lat REAL NOT NULL DEFAULT 0, free_minutes INTEGER NOT NULL DEFAULT 0, min_fee_cents INTEGER NOT NULL DEFAULT 0, max_fee_cents INTEGER NOT NULL DEFAULT 0, created_at TEXT)`,
 		`CREATE TABLE station_tariffs(id INTEGER PRIMARY KEY, station_id INTEGER, period_name TEXT, start_time TEXT, end_time TEXT, price_cents_per_kwh INTEGER, service_fee_cents_per_kwh INTEGER, enabled INTEGER, created_at TEXT)`,
 	} {
 		if _, err = db.Exec(ddl); err != nil {
@@ -104,6 +104,10 @@ func TestUpdateStationCrossTenantForbidden(t *testing.T) {
 // 邮箱改写必须发生在「再次输入手机号确认」校验之后。
 // 原实现先 UPDATE 邮箱再校验，导致即使返回 409，别人的邮箱已被改掉，
 // 通知邮件会被投递到攻击者邮箱。
+//
+// P1-11 之后规则进一步收紧：手机号二次确认已被证明不构成所有权证明，
+// 租户管理员对**非自助注册**的既有账号一律 403（更严格），
+// 因此这里期望 403（Forbidden）而不是 409，且邮箱必须保持原样。
 func TestCreateUserDoesNotHijackEmail(t *testing.T) {
 	db := newSecurityTestDB(t)
 	defer db.Close()
@@ -113,14 +117,14 @@ func TestCreateUserDoesNotHijackEmail(t *testing.T) {
 
 	a := &App{DB: db}
 	// 租户1的管理员试图把已属于租户2的手机号加到自己租户，
-	// 且未确认手机号 —— 必须返回 409，且邮箱不得被改。
+	// 且未确认手机号 —— 必须被拒绝，且邮箱不得被改。
 	body := `{"phone":"13800000001","email":"hack@x.com","name":"攻击者","role":"user","tenantId":2}`
 	req := httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(body))
 	req = req.WithContext(contextWith(req, Session{Role: "tenant_admin", TenantID: 1}))
 	rr := httptest.NewRecorder()
 	a.createUser(rr, req)
-	if rr.Code != http.StatusConflict {
-		t.Fatalf("status=%d want 409, body=%s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status=%d want 403, body=%s", rr.Code, rr.Body.String())
 	}
 	var email string
 	_ = db.QueryRow(`SELECT email FROM users WHERE id=1`).Scan(&email)
@@ -128,6 +132,32 @@ func TestCreateUserDoesNotHijackEmail(t *testing.T) {
 		t.Fatalf("email was hijacked before confirmation: email=%s want a@a.com", email)
 	}
 	t.Log("email hijack blocked OK")
+}
+
+// TestCreateUserSelfRegisteredAllowed 回归（P1-11）：
+// 自助注册账号（用户自己用手机号验证码验证过所有权），
+// 租户管理员可以直接开通到本租户，且不得被邮箱输入卡住。
+func TestCreateUserSelfRegisteredAllowed(t *testing.T) {
+	db := newSecurityTestDB(t)
+	defer db.Close()
+	_, _ = db.Exec(`INSERT INTO users(id,phone,name,email,status,self_registered) VALUES(1,'13800000001','张三','a@a.com','active',1)`)
+	_, _ = db.Exec(`INSERT INTO tenants(id,name,status,created_at) VALUES(1,'租户1','active','2026-01-01T00:00:00Z')`)
+
+	a := &App{DB: db}
+	body := `{"phone":"13800000001","email":"","name":"运营填写","role":"user"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(body))
+	req = req.WithContext(contextWith(req, Session{Role: "tenant_admin", TenantID: 1}))
+	rr := httptest.NewRecorder()
+	a.createUser(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200, body=%s", rr.Code, rr.Body.String())
+	}
+	var cnt int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM tenant_users WHERE user_id=1 AND tenant_id=1`).Scan(&cnt)
+	if cnt != 1 {
+		t.Fatalf("self-registered user was not attached to tenant, cnt=%d", cnt)
+	}
+	t.Log("self-registered attach OK")
 }
 
 // TestUpdateUserCannotChangeGlobalFields 回归：租户管理员不得修改全局主档

@@ -3,6 +3,7 @@ package device
 import (
 	"bufio"
 	"database/sql"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"io"
 	"net"
 	"testing"
@@ -28,21 +29,31 @@ func deviceTestDB(t *testing.T) *sql.DB {
 	}
 	db.SetMaxOpenConns(1)
 	for _, ddl := range []string{
-		`CREATE TABLE piles(id INTEGER PRIMARY KEY,device_no TEXT,status TEXT,last_seen_at TEXT,station_id INTEGER)`,
-		`CREATE TABLE guns(id INTEGER PRIMARY KEY,pile_id INTEGER,gun_no INTEGER,gun_code TEXT,status TEXT NOT NULL DEFAULT 'idle')`,
+		// device_no14 是 piles 的桩号尾 14 位物化列（生产库由迁移 + 触发器维护）。
+		// 测试库这里显式建列并回填，让 resolvePile 走索引路径。
+		`CREATE TABLE piles(id INTEGER PRIMARY KEY,device_no TEXT,device_no14 TEXT NOT NULL DEFAULT '',status TEXT,last_seen_at TEXT,station_id INTEGER,
+			firmware_version TEXT NOT NULL DEFAULT '',health INTEGER NOT NULL DEFAULT 100,fault_count INTEGER NOT NULL DEFAULT 0,fault_note TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE guns(id INTEGER PRIMARY KEY,pile_id INTEGER,gun_no INTEGER,gun_code TEXT,status TEXT NOT NULL DEFAULT 'idle',
+			device_status TEXT NOT NULL DEFAULT '',fault_code TEXT NOT NULL DEFAULT '',last_report_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE reservations(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT NOT NULL DEFAULT 'pending',closed_at TEXT NOT NULL DEFAULT '')`,
 		// 字段的 NOT NULL/DEFAULT 必须与生产 schema 一致：
 		// 否则 Scan 到 NULL 会失败，rows.Next 仍返回 true，导致行被静默跳过。
-		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',energy_final INTEGER NOT NULL DEFAULT 0,last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE orders(id INTEGER PRIMARY KEY,gun_id INTEGER,status TEXT,energy_wh INTEGER NOT NULL DEFAULT 0,trade_no TEXT NOT NULL DEFAULT '',energy_final INTEGER NOT NULL DEFAULT 0,last_report_at TEXT NOT NULL DEFAULT '',end_at TEXT NOT NULL DEFAULT '',start_at TEXT NOT NULL DEFAULT '',
+			pile_amount_cents INTEGER NOT NULL DEFAULT 0,stop_reason TEXT NOT NULL DEFAULT '',gun_fault_code TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE energy_snapshots(id INTEGER PRIMARY KEY,order_id INTEGER,at TEXT,cumulative_wh INTEGER)`,
 		`CREATE TABLE device_commands(id INTEGER PRIMARY KEY,device_no TEXT,gun_code TEXT,command TEXT,payload TEXT,trade_no TEXT NOT NULL DEFAULT '',status TEXT,created_at TEXT,acked_at TEXT,expires_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE order_anomalies(id INTEGER PRIMARY KEY,order_id INTEGER,device_no TEXT,reason TEXT,reported_wh INTEGER,booked_wh INTEGER,created_at TEXT)`,
 		`CREATE TABLE stations(id INTEGER PRIMARY KEY,tariff_mode TEXT,price_cents_per_kwh INTEGER,service_fee_cents_per_kwh INTEGER,loss_percent REAL)`,
 		`CREATE TABLE station_tariffs(id INTEGER PRIMARY KEY,station_id INTEGER,period_name TEXT,start_time TEXT,end_time TEXT,price_cents_per_kwh INTEGER,service_fee_cents_per_kwh INTEGER,enabled INTEGER)`,
+		`CREATE TABLE wallets(id INTEGER PRIMARY KEY,tenant_id INTEGER,tenant_user_id INTEGER,balance_cents INTEGER,frozen_cents INTEGER)`,
 	} {
 		if _, err = db.Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// 回填 device_no14（生产库由触发器维护）。
+	if _, err = db.Exec(`UPDATE piles SET device_no14=substr(device_no,-14)`); err != nil {
+		t.Fatal(err)
 	}
 	return db
 }
@@ -517,7 +528,7 @@ func TestTransactionOnSettledOrderIsIdempotent(t *testing.T) {
 
 // TestPlausibleEnergy 回归：伪造电量必须被合理性校验拦下。
 func TestPlausibleEnergy(t *testing.T) {
-	start := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
+	start := clock.Format2(clock.Now().Add(-10 * time.Minute))
 	// 10 分钟充满 400kW → 上限约 400*600/1000 = 240kWh + 50kWh 容差 = 290kWh
 	if !plausibleEnergy(0, 200_000, start) {
 		t.Fatal("200kWh in 10min should be plausible")

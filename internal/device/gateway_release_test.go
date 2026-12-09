@@ -1,6 +1,7 @@
 package device
 
 import (
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"testing"
 	"time"
 )
@@ -103,13 +104,13 @@ func TestTransactionDoesNotReleaseGunOnFailure(t *testing.T) {
 func TestFlushPendingDropsExpiredCommands(t *testing.T) {
 	dc, db, _ := newTestPeer(t, "32068400000001")
 	// 一条已过期的 START（1 小时前就该送达）
-	expired := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	expired := clock.Format2(clock.Now().Add(-time.Hour))
 	if _, err := db.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,trade_no,status,created_at,expires_at)
 		VALUES('32068400000001','3206840000000101','START','1','','pending',?,?)`, expired, expired); err != nil {
 		t.Fatal(err)
 	}
 	// 一条仍在有效期内的 STOP
-	fresh := time.Now().Add(time.Hour).Format(time.RFC3339)
+	fresh := clock.Format2(clock.Now().Add(time.Hour))
 	if _, err := db.Exec(`INSERT INTO device_commands(device_no,gun_code,command,payload,trade_no,status,created_at,expires_at)
 		VALUES('32068400000001','3206840000000101','STOP','1','','pending',?,?)`, expired, fresh); err != nil {
 		t.Fatal(err)

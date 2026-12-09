@@ -2,6 +2,7 @@ package app
 
 import (
 	"database/sql"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"testing"
 	"time"
 
@@ -291,7 +292,7 @@ func TestCalcChargeTouNoRoundingLoss(t *testing.T) {
 	cum := int64(0)
 	for i := 0; i < 48; i++ {
 		cum += 999
-		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		at := clock.Format2(base.Add(time.Duration(i) * 30 * time.Minute))
 		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, at, cum)
 	}
 	bd, err := calcCharge(db, 1, cum, snap2)
@@ -344,7 +345,7 @@ func TestCalcChargeTouTotalMatchesFlat(t *testing.T) {
 	cum := int64(0)
 	for i := 0; i < 48; i++ {
 		cum += 999
-		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		at := clock.Format2(base.Add(time.Duration(i) * 30 * time.Minute))
 		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, at, cum)
 	}
 	flatBD, err := calcCharge(db, 1, cum, flat)

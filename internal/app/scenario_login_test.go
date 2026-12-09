@@ -3,6 +3,7 @@ package app
 import (
 	"database/sql"
 	"encoding/json"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -66,18 +67,18 @@ func decodeJSONBody(raw string, out *map[string]any) {
 // 它们在字典爆破里与 admin123 没有实质区别。
 func TestLoginPasswordStrengthRules(t *testing.T) {
 	rejected := []string{
-		"",             // 空
-		"123",          // 太短
-		"12345678",     // 纯数字且长度达标
-		"abcdefgh",     // 纯字母且长度达标
-		"admin123",     // 常见弱口令
-		"Admin@123",    // 弱口令的常见变形
-		"password",     // 弱口令
-		"password1",    // 弱口令
-		"123456789",    // 弱口令
-		"qwerty",       // 弱口令
-		"charging123",  // 业务相关弱口令
-		"        ",     // 全空白
+		"",            // 空
+		"123",         // 太短
+		"12345678",    // 纯数字且长度达标
+		"abcdefgh",    // 纯字母且长度达标
+		"admin123",    // 常见弱口令
+		"Admin@123",   // 弱口令的常见变形
+		"password",    // 弱口令
+		"password1",   // 弱口令
+		"123456789",   // 弱口令
+		"qwerty",      // 弱口令
+		"charging123", // 业务相关弱口令
+		"        ",    // 全空白
 	}
 	for _, pwd := range rejected {
 		if err := validatePasswordStrength(pwd); err == nil {
@@ -85,10 +86,10 @@ func TestLoginPasswordStrengthRules(t *testing.T) {
 		}
 	}
 	accepted := []string{
-		"Test@123456", // 字母+数字+符号
-		"Chg-2026!",   // 字母+数字+符号
+		"Test@123456",  // 字母+数字+符号
+		"Chg-2026!",    // 字母+数字+符号
 		"charging2026", // 字母+数字
-		"Zx9!kLm2",    // 混合
+		"Zx9!kLm2",     // 混合
 		"   Test@123 ", // 首尾空白会被 trim，trim 后仍合规
 	}
 	for _, pwd := range accepted {
@@ -197,7 +198,7 @@ func TestLoginLockExpires(t *testing.T) {
 	}
 	// 手工把锁定时间改到过去，模拟锁定期结束
 	_, _ = e.db.Exec(`UPDATE login_attempts SET locked_until=? WHERE scope='user'`,
-		time.Now().Add(-time.Minute).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(-time.Minute)))
 
 	code, resp := loginCall(a, "13800000001", "Test@123456", "10.0.0.2:1234")
 	if code != 200 {
@@ -377,7 +378,7 @@ func TestLoginFailureWindowExpires(t *testing.T) {
 	loginCall(a, "13800000001", "WrongPass123", "10.0.0.50:1234")
 	// 把 last_fail_at 改到窗口之外
 	_, _ = e.db.Exec(`UPDATE login_attempts SET last_fail_at=? WHERE scope='user'`,
-		time.Now().Add(-2*time.Hour).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(-2*time.Hour)))
 
 	// 再失败一次 → 计数应重置为 1，不触发锁定
 	code, resp := loginCall(a, "13800000001", "WrongPass123", "10.0.0.50:1234")

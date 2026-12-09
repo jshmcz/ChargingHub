@@ -1,11 +1,10 @@
 package app
 
 import (
-	"database/sql"
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // 平台级全局配置：目前只有对外域名 base_url，供二维码生成使用。
@@ -22,7 +21,7 @@ func (a *App) getConfig(key string) string {
 func (a *App) setConfig(key, value string) error {
 	_, err := a.DB.Exec(`INSERT INTO platform_configs(key,value,updated_at) VALUES(?,?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`,
-		key, value, time.Now().Format(time.RFC3339))
+		key, value, clock.NowString())
 	return err
 }
 
@@ -53,17 +52,25 @@ func (a *App) putPlatformConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"baseUrl": base})
 }
 
-// nextPileSeq 生成全局递增桩流水（10 位，不足补 0）。用事务内计数表保证并发唯一。
+// nextPileSeq 生成全局递增桩流水（10 位，不足补 0）。
+//
+// 早期实现是「SELECT 计数 → 加一 → UPSERT 写回」三步裸操作：
+// 两个并发建桩请求会读到同一个计数、生成**相同的桩编号**，
+// 后提交的那个撞上 piles.device_no 的唯一索引而失败，
+// 表现为「新建充电桩偶发失败，重试一次又好了」——
+// 而且失败的是唯一索引，用户完全不知道自己撞了什么。
+//
+// 现在用一条带 RETURNING 的原子 UPSERT：
+// SQLite 在同一语句里完成「读 + 加 + 写」，并发调用会串行执行，
+// 拿到的是严格递增且不重复的值。
 func (a *App) nextPileSeq() (int64, error) {
 	var seq int64
-	err := a.DB.QueryRow(`SELECT value FROM platform_configs WHERE key='pile_seq'`).Scan(&seq)
-	if err == sql.ErrNoRows {
-		seq = 0
-	} else if err != nil {
-		return 0, err
-	}
-	seq++
-	if err = a.setConfig("pile_seq", fmt.Sprintf("%d", seq)); err != nil {
+	err := a.DB.QueryRow(`
+		INSERT INTO platform_configs(key,value,updated_at) VALUES('pile_seq','1',?)
+		ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(platform_configs.value AS INTEGER)+1 AS TEXT),
+			updated_at=excluded.updated_at
+		RETURNING CAST(value AS INTEGER)`, clock.NowString()).Scan(&seq)
+	if err != nil {
 		return 0, err
 	}
 	return seq, nil

@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func TestScenarioTariffSnapshotFreezesPriceAtOrderStart(t *testing.T) {
 
 	// 桩端上报终值 10000Wh，触发结算
 	if _, err := e.db.Exec(`UPDATE orders SET energy_wh=10000, energy_final=1, end_at=? WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID); err != nil {
+		clock.NowString(), orderID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.app.settleOrder(orderID); err != nil {
@@ -100,7 +101,7 @@ func TestScenarioTariffSnapshotFreezesTouPeriods(t *testing.T) {
 	}
 
 	if _, err := e.db.Exec(`UPDATE orders SET energy_wh=10000, energy_final=1, end_at=? WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID); err != nil {
+		clock.NowString(), orderID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.app.settleOrder(orderID); err != nil {
@@ -132,7 +133,7 @@ func TestScenarioLegacyOrderWithoutSnapshotFallsBack(t *testing.T) {
 	if _, err := e.db.Exec(`INSERT INTO orders(id,tenant_id,station_id,gun_id,tenant_user_id,status,
 		start_at,end_at,energy_wh,energy_final,tariff_snapshot,created_at)
 		VALUES(9001,1,1,1,1,'pending_settle',?,?,10000,1,'',?)`,
-		time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339)); err != nil {
+		clock.NowString(), clock.NowString(), clock.NowString()); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.app.settleOrder(9001); err != nil {
@@ -179,14 +180,14 @@ func TestScenarioTouRoundingDoesNotLoseCents(t *testing.T) {
 	cum := int64(0)
 	for i := 0; i < 48; i++ {
 		cum += 999
-		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		at := clock.Format2(base.Add(time.Duration(i) * 30 * time.Minute))
 		if _, err := e.db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`,
 			orderID, at, cum); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := e.db.Exec(`UPDATE orders SET energy_wh=?, energy_final=1, end_at=? WHERE id=?`,
-		cum, time.Now().Format(time.RFC3339), orderID); err != nil {
+		cum, clock.NowString(), orderID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.app.settleOrder(orderID); err != nil {
@@ -234,14 +235,14 @@ func TestScenarioTouSegmentsSumToTotal(t *testing.T) {
 	cum := int64(0)
 	for i := 0; i < 48; i++ {
 		cum += 999
-		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		at := clock.Format2(base.Add(time.Duration(i) * 30 * time.Minute))
 		if _, err := e.db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(?,?,?)`,
 			orderID, at, cum); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := e.db.Exec(`UPDATE orders SET energy_wh=?, energy_final=1, end_at=? WHERE id=?`,
-		cum, time.Now().Format(time.RFC3339), orderID); err != nil {
+		cum, clock.NowString(), orderID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.app.settleOrder(orderID); err != nil {

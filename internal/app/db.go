@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"github.com/jshmcz/ChargingHub/internal/config"
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
@@ -24,8 +25,14 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL DEFAULT '',
   role TEXT NOT NULL DEFAULT 'user',
   status TEXT NOT NULL DEFAULT 'active',
+  -- self_registered：1 = 该账号是通过自助注册（手机号验证码）创建的，
+  -- 用户自己证明过手机号所有权，因此租户管理员可以在后台把它挂到自己租户下。
+  -- 0 = 由平台或运营创建的账号，不能被租户管理员直接拉走（否则就回到了
+  -- 「用别人的手机号就能枚举并接管账号」的老问题）。
+  self_registered INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email<>'';
 CREATE TABLE IF NOT EXISTS tenants (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -34,8 +41,8 @@ CREATE TABLE IF NOT EXISTS tenants (
 );
 CREATE TABLE IF NOT EXISTS tenant_users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  user_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
   role TEXT NOT NULL DEFAULT 'user',
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL,
@@ -44,8 +51,8 @@ CREATE TABLE IF NOT EXISTS tenant_users (
 CREATE INDEX IF NOT EXISTS idx_tenant_users_user ON tenant_users(user_id);
 CREATE TABLE IF NOT EXISTS wallets (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  tenant_user_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  tenant_user_id INTEGER NOT NULL REFERENCES tenant_users(id),
   balance_cents INTEGER NOT NULL DEFAULT 0,
   -- frozen_cents：已被「启动充电」预扣冻结的金额。
   -- 可用余额 = balance_cents - frozen_cents。
@@ -61,9 +68,9 @@ CREATE TABLE IF NOT EXISTS wallets (
 );
 CREATE TABLE IF NOT EXISTS wallet_ledgers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  wallet_id INTEGER NOT NULL,
-  tenant_user_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  wallet_id INTEGER NOT NULL REFERENCES wallets(id),
+  tenant_user_id INTEGER NOT NULL REFERENCES tenant_users(id),
   kind TEXT NOT NULL,
   amount_cents INTEGER NOT NULL,
   balance_after INTEGER NOT NULL,
@@ -78,7 +85,7 @@ CREATE TABLE IF NOT EXISTS wallet_ledgers (
 CREATE INDEX IF NOT EXISTS idx_ledgers_wallet ON wallet_ledgers(wallet_id, id);
 CREATE TABLE IF NOT EXISTS stations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
   name TEXT NOT NULL,
   address TEXT NOT NULL DEFAULT '',
   area_code TEXT NOT NULL DEFAULT '',
@@ -97,13 +104,27 @@ CREATE TABLE IF NOT EXISTS stations (
   pre_auth_cents INTEGER NOT NULL DEFAULT 0,
   -- max_overdraft_cents：本场站允许的最大透支额度（分），0 表示沿用全局默认。
   max_overdraft_cents INTEGER NOT NULL DEFAULT 0,
+  -- contact_phone：场站对外联系电话（用户找桩位、报障时用）。
+  contact_phone TEXT NOT NULL DEFAULT '',
+  -- business_hours：营业时间描述，如「00:00-24:00」「全天」。
+  business_hours TEXT NOT NULL DEFAULT '',
+  -- lng / lat：场站经纬度，用于「按距离排序」与地图展示。
+  -- 空串表示未知坐标，排序时排在最后而不是当成 0 坐标。
+  lng REAL NOT NULL DEFAULT 0,
+  lat REAL NOT NULL DEFAULT 0,
+  -- free_minutes：免单时长（分钟）。用户在免单时长内拔枪结束不扣费。
+  free_minutes INTEGER NOT NULL DEFAULT 0,
+  -- min_fee_cents：起步价（分）。订单电费低于此值时按此值收取。
+  min_fee_cents INTEGER NOT NULL DEFAULT 0,
+  -- max_fee_cents：封顶价（分）。单笔订单费用上限，0 表示不封顶。
+  max_fee_cents INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_stations_tenant ON stations(tenant_id);
 CREATE TABLE IF NOT EXISTS station_tariffs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  station_id INTEGER NOT NULL,
+  station_id INTEGER NOT NULL REFERENCES stations(id),
   period_name TEXT NOT NULL DEFAULT '',
   start_time TEXT NOT NULL,
   end_time TEXT NOT NULL,
@@ -115,9 +136,14 @@ CREATE TABLE IF NOT EXISTS station_tariffs (
 CREATE INDEX IF NOT EXISTS idx_tariffs_station ON station_tariffs(station_id, id);
 CREATE TABLE IF NOT EXISTS piles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  station_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  station_id INTEGER NOT NULL REFERENCES stations(id),
   device_no TEXT NOT NULL UNIQUE,
+  -- device_no14 是 device_no 的后 14 位（云快充 V1.6 的桩编号为 14 位 BCD）。
+  -- 早期 resolvePile 用 substr(device_no,-14)=? 做历史 16 位桩号兼容，
+  -- 那是对列做函数调用 → 无法走索引 → 每次心跳都全表扫 piles。
+  -- 这里把后 14 位物化成独立列并建索引，等值匹配即可命中。
+  device_no14 TEXT NOT NULL DEFAULT '',
   -- status 是「设备连通状态」，只有三个取值：pending（从未接入）/ online（心跳正常）/ offline（心跳超时）。
   -- 仅由设备网关（0x01 登录、0x03 心跳）与离线巡检写入，运营侧不得手工修改。
   status TEXT NOT NULL DEFAULT 'pending',
@@ -126,29 +152,63 @@ CREATE TABLE IF NOT EXISTS piles (
   enabled INTEGER NOT NULL DEFAULT 1,
   notify_enabled INTEGER NOT NULL DEFAULT 1,
   last_seen_at TEXT NOT NULL DEFAULT '',
+  -- firmware_version 是桩端上报的固件版本（0x01 登录帧或 0x13 扩展字段）。
+  -- 现场排查「某型号桩行为异常」时，第一件事就是确认固件版本。
+  firmware_version TEXT NOT NULL DEFAULT '',
+  -- health 是桩健康度评分（0~100），由在线率、故障次数、离线时长综合计算。
+  -- 100 = 一直在线无故障；分数越低越需要巡检。
+  health INTEGER NOT NULL DEFAULT 100,
+  -- fault_count 累计硬件故障上报次数（0x13 fault_code 非 0 时累加）。
+  fault_count INTEGER NOT NULL DEFAULT 0,
+  -- fault_note 最近一次故障描述（枪号 + 故障码），供运维列表直接展示。
+  fault_note TEXT NOT NULL DEFAULT '',
+  -- maintenance_status 是**人工标记**的运维状态，与 status（设备连通状态）完全解耦：
+  --   normal（默认）正常运行
+  --   fault 桩故障：现场或运营标记「这台桩坏了」
+  --   maintenance 检修中：设备已拉到检修位
+  -- 标记为故障/检修的桩会拒绝新的充电启动与新预约，
+  -- 但不影响正在充电的订单，也影响它继续上报心跳。
+  maintenance_status TEXT NOT NULL DEFAULT 'normal',
+  -- rated_power_kw 是桩的额定功率（kW）。
+  -- 用于前端展示与充电时长预估（「按 120kW 充满还需约 25 分钟」）。
+  -- 0 表示未知（现场未登记），不参与任何计费计算。
+  rated_power_kw REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_piles_station ON piles(station_id);
+CREATE INDEX IF NOT EXISTS idx_piles_tenant ON piles(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_piles_status ON piles(status);
 CREATE TABLE IF NOT EXISTS guns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  pile_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  pile_id INTEGER NOT NULL REFERENCES piles(id),
   gun_no INTEGER NOT NULL,
   gun_code TEXT NOT NULL DEFAULT '',
   qr_token TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'idle',
+  -- device_status 是桩端 0x13 上报的**原始枪状态字节**（十六进制字符串）。
+  -- 平台的 status 是「业务状态」（idle/charging/fault/…），
+  -- 与桩端原始状态码不是一回事：桩端状态码只有桩固件知道含义，
+  -- 平台不应该猜。这里只做留痕，供现场对账与故障排查。
+  device_status TEXT NOT NULL DEFAULT '',
+  -- fault_code 是桩端 0x13 上报的硬件故障码（十六进制字符串），0 表示无故障。
+  fault_code TEXT NOT NULL DEFAULT '',
+  -- last_report_at 是最近一次收到该枪 0x13 上报的时间。
+  last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   UNIQUE(pile_id, gun_no),
   UNIQUE(gun_code),
   UNIQUE(qr_token)
 );
 CREATE INDEX IF NOT EXISTS idx_guns_pile ON guns(pile_id);
+CREATE INDEX IF NOT EXISTS idx_guns_tenant ON guns(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_guns_status ON guns(status);
 CREATE TABLE IF NOT EXISTS reservations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  station_id INTEGER NOT NULL,
-  gun_id INTEGER NOT NULL,
-  tenant_user_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  station_id INTEGER NOT NULL REFERENCES stations(id),
+  gun_id INTEGER NOT NULL REFERENCES guns(id),
+  tenant_user_id INTEGER NOT NULL REFERENCES tenant_users(id),
   start_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL,
@@ -157,12 +217,14 @@ CREATE TABLE IF NOT EXISTS reservations (
   postpone_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_res_pending ON reservations(status, start_at);
+CREATE INDEX IF NOT EXISTS idx_res_gun ON reservations(gun_id);
+CREATE INDEX IF NOT EXISTS idx_res_tenant_user ON reservations(tenant_user_id);
 CREATE TABLE IF NOT EXISTS orders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tenant_id INTEGER NOT NULL,
-  station_id INTEGER NOT NULL,
-  gun_id INTEGER NOT NULL,
-  tenant_user_id INTEGER NOT NULL,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  station_id INTEGER NOT NULL REFERENCES stations(id),
+  gun_id INTEGER NOT NULL REFERENCES guns(id),
+  tenant_user_id INTEGER NOT NULL REFERENCES tenant_users(id),
   reservation_id INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'charging',
   start_at TEXT NOT NULL,
@@ -196,13 +258,24 @@ CREATE TABLE IF NOT EXISTS orders (
   settle_retry_at TEXT NOT NULL DEFAULT '',
   -- settle_attempts：结算失败次数，用于指数退避计算下次重试间隔。
   settle_attempts INTEGER NOT NULL DEFAULT 0,
+  -- pile_amount_cents：桩端 0x3B 上报的**桩端计费金额**（分）。
+  -- 平台按分时费率算出的 amount_cents 与它不一致时，就是「桩屏金额与平台账单对不上」，
+  -- 早期只写日志，容器重启即丢失，现场无从对账。这里落库以便比对。
+  pile_amount_cents INTEGER NOT NULL DEFAULT 0,
+  -- stop_reason：桩端上报的停止原因码（十六进制字符串），0 表示正常结束。
+  stop_reason TEXT NOT NULL DEFAULT '',
+  -- gun_fault_code：本单充电期间桩端上报过的硬件故障码。
+  gun_fault_code TEXT NOT NULL DEFAULT '',
   last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, end_at);
+CREATE INDEX IF NOT EXISTS idx_orders_gun ON orders(gun_id);
+CREATE INDEX IF NOT EXISTS idx_orders_tenant ON orders(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_orders_tenant_user ON orders(tenant_id, tenant_user_id);
 CREATE TABLE IF NOT EXISTS energy_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
   at TEXT NOT NULL,
   cumulative_wh INTEGER NOT NULL DEFAULT 0
 );
@@ -221,6 +294,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
 CREATE TABLE IF NOT EXISTS smtp_configs (
   tenant_id INTEGER PRIMARY KEY,
   host TEXT NOT NULL DEFAULT '',
@@ -271,7 +345,7 @@ CREATE INDEX IF NOT EXISTS idx_devcmd_device ON device_commands(device_no, statu
 -- 早期这类差异只写 stdout，容器重启或日志轮转后即丢失，无法对账。
 CREATE TABLE IF NOT EXISTS order_anomalies (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  order_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
   device_no TEXT NOT NULL DEFAULT '',
   reason TEXT NOT NULL DEFAULT '',
   reported_wh INTEGER NOT NULL DEFAULT 0,
@@ -305,7 +379,82 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(scope, scope_key);
+-- audit_logs 审计日志：登录/改价/租户管理/凭据变更等关键事件入库。
+--
+-- 早期审计只写 stdout，容器日志轮转上限 30MB 且随容器销毁而消失，
+-- 「三个月前谁把费率从 1.2 改成 3.5」这类问题永远查不到。
+-- 这张表只增不改：接口层不提供任何修改/删除入口。
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id INTEGER NOT NULL DEFAULT 0,
+  operator_id INTEGER NOT NULL DEFAULT 0,
+  operator_role TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  ip TEXT NOT NULL DEFAULT '',
+  ua TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs(tenant_id, id);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, id);
+-- alerts 告警中心：桩离线、结算失败、通知失败、命令超时等运营事件。
+-- 早期这些事件只出现在 stdout，运营没有任何感知渠道。
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id INTEGER NOT NULL DEFAULT 0,
+  level TEXT NOT NULL DEFAULT 'info',
+  category TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  device_no TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  acked_at TEXT NOT NULL DEFAULT '',
+  acked_by INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_tenant ON alerts(tenant_id, id);
+CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status, id);
+-- messages 站内信：给充电用户的系统消息（余额预警、异常提醒）。
+-- 与 notifications（发往邮箱的通知记录）分开：站内信是「站内」的，
+-- 不依赖 SMTP 是否配置成功。
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id INTEGER NOT NULL DEFAULT 0,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  read_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, id);
+-- verification_codes 注册与找回密码的短信验证码。
+-- 只保存哈希（SHA-256），不保存明文：数据库被拖走时不能直接拿来用。
+CREATE TABLE IF NOT EXISTS verification_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  phone TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vcode_phone ON verification_codes(phone, purpose);
 `
+
+// schemaVersion 当前数据库结构版本号。
+//
+// 早期迁移完全靠「CREATE TABLE IF NOT EXISTS + ALTER TABLE ADD COLUMN」的
+// 幂等写法，没有版本号，也没有顺序保证：
+//   - 无法判断某个迁移是否已执行过（只能靠「列是否存在」这种间接推断）；
+//   - 无法执行「降序不可逆」的迁移（例如重建表改唯一约束）；
+//   - 多一步迁移出错时，只能靠肉眼看 SQL 判断跑到哪一步了。
+//
+// 引入 PRAGMA user_version 作为结构版本：
+// 每个迁移带一个版本号，迁移框架按版本号升序执行、只执行比当前版本新的。
+// user_version 是 SQLite 内置的整数头，存的是「文件格式版本」，
+// 但它就是干这个用的 —— 社区普遍这么用，且不额外占空间。
+const schemaVersion = 5
 
 func OpenDB(cfg config.Config) (*sql.DB, error) {
 	if dir := filepath.Dir(cfg.DBPath); dir != "." && dir != "" {
@@ -324,19 +473,268 @@ func OpenDB(cfg config.Config) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	if err = migrateColumns(db); err != nil {
+	// 版本化迁移框架：按版本号升序执行，只跑比库内版本新的那些。
+	cur, err := dbVersion(db)
+	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("migrate columns: %w", err)
+		return nil, fmt.Errorf("read schema version: %w", err)
 	}
-	if err = migrateUserEmailUnique(db); err != nil {
+	for _, m := range migrations {
+		if m.version <= cur {
+			continue
+		}
+		if err = m.apply(db); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("migration v%d (%s): %w", m.version, m.name, err)
+		}
+		if err = setDBVersion(db, m.version); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("set schema version %d: %w", m.version, err)
+		}
+		appLog.Printf("migrate: applied v%d (%s)", m.version, m.name)
+	}
+	// 兜底：即便版本号已是最新，也确保所有迁移的最终效果存在
+	// （旧库可能是手工改过 user_version 的极端情况）。
+	if err = ensureSchema(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("migrate user email unique: %w", err)
+		return nil, fmt.Errorf("ensure schema: %w", err)
 	}
-	if err = seedSuperAdmin(db); err != nil {
+	if err = seedSuperAdmin(db, cfg); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// migration 一条版本化迁移。
+type migration struct {
+	version int
+	name    string
+	apply   func(*sql.DB) error
+}
+
+// migrations 全部版本化迁移，按 version 升序。
+//
+// v1/v2 是历史迁移（原本以独立函数形式存在），在版本框架引入前
+// 已经以幂等方式在每次启动时执行过，所以它们的 apply 依然是幂等的，
+// 只是被纳入了版本管理。
+// v3 起是本次新增的结构变更。
+var migrations = []migration{
+	{version: 1, name: "columns", apply: migrateColumns},
+	{version: 2, name: "user_email_unique", apply: migrateUserEmailUnique},
+	{version: 3, name: "indexes", apply: migrateIndexes},
+	{version: 4, name: "timestamps_to_utc", apply: migrateTimestampsToUTC},
+	{version: 5, name: "foreign_keys", apply: migrateForeignKeys},
+}
+
+// dbVersion 读取当前结构版本号。
+func dbVersion(db *sql.DB) (int, error) {
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// setDBVersion 写入结构版本号。
+func setDBVersion(db *sql.DB, v int) error {
+	_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v))
+	return err
+}
+
+// ensureSchema 幂等地保证关键索引与表存在。
+//
+// 之所以要在版本框架之外再做一次「兜底」：版本号可能被外部工具
+// （或一次手工改库的运维操作）改乱，导致某个迁移被跳过。
+// 这里保证「无论版本号如何，索引都在」。
+//
+// 必须**先补列再建索引**：索引依赖的列（piles.device_no14 等）
+// 是迁移里新增的，若版本号被改乱导致 migrateColumns 被跳过，
+// 直接建索引会报「no such column」。
+func ensureSchema(db *sql.DB) error {
+	if err := migrateColumns(db); err != nil {
+		return err
+	}
+	return migrateIndexes(db)
+}
+
+// migrateIndexes 补齐查询用到的索引。
+//
+// 早期建表只给一部分表建了索引，11 处高频查询缺索引：
+// piles.tenant_id / guns.tenant_id / orders.gun_id / orders.tenant_id /
+// reservations.gun_id / users.email / piles.status / guns.status ...
+// 这些列全都出现在「按租户/按枪/按状态」的过滤条件里，
+// 站点跑上几个月后单次列表查询就会退化成全表扫。
+func migrateIndexes(db *sql.DB) error {
+	stmts := []string{
+		`CREATE INDEX IF NOT EXISTS idx_piles_tenant ON piles(tenant_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_piles_status ON piles(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_guns_tenant ON guns(tenant_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_guns_status ON guns(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_res_gun ON reservations(gun_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_res_tenant_user ON reservations(tenant_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_gun ON orders(gun_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_tenant ON orders(tenant_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_orders_tenant_user ON orders(tenant_id, tenant_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)`,
+		`CREATE INDEX IF NOT EXISTS idx_wallets_tenant_user ON wallets(tenant_id, tenant_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ledgers_tenant_user ON wallet_ledgers(tenant_id, tenant_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_ledgers_tenant_created ON wallet_ledgers(tenant_id, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_tariffs_station ON station_tariffs(station_id, id)`,
+		// 桩号尾部匹配索引：resolvePile 早期用 `substr(device_no,-14)=?`
+		// 做兼容匹配，那是对列做函数调用 → 索引失效 → 每帧心跳都全表扫 piles。
+		// 改为把「后 14 位」物化成 device_no14 列并建索引，查询走索引等值匹配。
+		`CREATE INDEX IF NOT EXISTS idx_piles_dev14 ON piles(device_no14)`,
+		// 场站坐标：按距离排序 / 地图筛选
+		`CREATE INDEX IF NOT EXISTS idx_stations_geo ON stations(tenant_id, lng, lat)`,
+		// 告警去重：同 (category, device_no) 30 分钟窗口内不重复
+		`CREATE INDEX IF NOT EXISTS idx_alerts_dedupe ON alerts(category, device_no, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_alerts_tenant ON alerts(tenant_id, status, id)`,
+		// 站内信：按用户取未读
+		`CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(tenant_id, user_id, read_at, id)`,
+		// 审计日志：按租户 + 时间倒序查询
+		`CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit_logs(tenant_id, id)`,
+		// 验证码：按手机号 + 类型取最新
+		`CREATE INDEX IF NOT EXISTS idx_vcode_phone ON verification_codes(phone, purpose, id)`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return fmt.Errorf("%s: %w", s, err)
+		}
+	}
+	// device_no14 物化列：用触发器自动维护，避免每条 INSERT 都要记得填。
+	if err := migratePileDeviceNo14(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migratePileDeviceNo14 维护 piles.device_no14（device_no 的后 14 位）。
+//
+// 背景：设备网关的 resolvePile 早期写成
+//
+//	WHERE device_no=? OR substr(device_no,-14)=?
+//
+// substr() 是对列做函数调用 → SQLite 无法使用索引 → 每来一帧心跳
+// （桩端 10 秒一次）就全表扫一遍 piles。桩数量上百后，
+// 网关的 DB 写入会把唯一的 SQLite 连接占满，API 全面卡顿。
+//
+// 修法：把后 14 位物化成独立列 + 索引，等值匹配即可命中。
+// 用触发器维护，任何写入路径（管理端、批量导入、测试）都自动生效。
+func migratePileDeviceNo14(db *sql.DB) error {
+	// 回填历史数据（幂等）。
+	if _, err := db.Exec(`UPDATE piles SET device_no14=substr(device_no,-14)
+		WHERE device_no<>'' AND device_no14<>substr(device_no,-14)`); err != nil {
+		return fmt.Errorf("backfill device_no14: %w", err)
+	}
+	// 触发器：INSERT 时写入，UPDATE device_no 时同步。
+	// CREATE TRIGGER IF NOT EXISTS 保证重复执行安全。
+	if _, err := db.Exec(`CREATE TRIGGER IF NOT EXISTS trg_piles_dev14_ins
+		AFTER INSERT ON piles
+		BEGIN
+			UPDATE piles SET device_no14=substr(NEW.device_no,-14)
+			WHERE id=NEW.id AND device_no14<>substr(NEW.device_no,-14);
+		END`); err != nil {
+		return fmt.Errorf("create trigger piles dev14 ins: %w", err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER IF NOT EXISTS trg_piles_dev14_upd
+		AFTER UPDATE OF device_no ON piles
+		BEGIN
+			UPDATE piles SET device_no14=substr(NEW.device_no,-14)
+			WHERE id=NEW.id AND device_no14<>substr(NEW.device_no,-14);
+		END`); err != nil {
+		return fmt.Errorf("create trigger piles dev14 upd: %w", err)
+	}
+	return nil
+}
+
+// migrateTimestampsToUTC 把历史时间戳统一成 UTC（`...Z`）格式。
+//
+// 为什么必须做数据迁移（不能只改写入代码）：
+// 时间比较在 SQLite 里是**字符串字典序比较**。
+// 旧数据形如 `2026-12-09T11:37:08+08:00`，新数据形如 `2026-12-09T03:37:08Z`：
+//
+//	"2026-12-09T11:37:08+08:00" > "2026-12-09T03:37:08Z"   ← 字典序
+//	但实际时间点前者比后者晚 8 小时                        ← 真实时间
+//
+// 两串混存后，「今天的订单」「近 7 天的流水」「会话是否过期」
+// 全部算错 —— 而且不报错，只是数字 quietly 地不对。
+//
+// 迁移方式：用 SQLite 的 strftime('%Y-%m-%dT%H:%M:%SZ', col) 转换。
+// SQLite 的日期函数能解析 RFC3331 带偏移的输入并统一转成 UTC，
+// 正是我们要的语义。
+//
+// 幂等：已经带 Z 的值再转一次结果不变，所以重复执行安全。
+func migrateTimestampsToUTC(db *sql.DB) error {
+	// 需要转换的 (表, 列) 清单。
+	// 只列**存放绝对时刻**的列；像 stations.default_start_time（"22:00"）
+	// 这种时刻字符串绝不能碰。
+	targets := []struct{ table, col string }{
+		{"users", "created_at"},
+		{"tenants", "created_at"},
+		{"tenant_users", "created_at"},
+		{"stations", "created_at"},
+		{"station_tariffs", "created_at"},
+		{"piles", "created_at"},
+		{"piles", "last_seen_at"},
+		{"guns", "created_at"},
+		{"guns", "last_report_at"},
+		{"reservations", "start_at"},
+		{"reservations", "created_at"},
+		{"reservations", "started_at"},
+		{"reservations", "closed_at"},
+		{"orders", "start_at"},
+		{"orders", "end_at"},
+		{"orders", "settle_at"},
+		{"orders", "settle_retry_at"},
+		{"orders", "last_report_at"},
+		{"orders", "created_at"},
+		{"energy_snapshots", "at"},
+		{"sessions", "created_at"},
+		{"sessions", "last_active"},
+		{"sessions", "expires_at"},
+		{"wallet_ledgers", "created_at"},
+		{"wallets", "updated_at"},
+		{"device_commands", "created_at"},
+		{"device_commands", "acked_at"},
+		{"device_commands", "expires_at"},
+		{"notifications", "created_at"},
+		{"notifications", "sent_at"},
+		{"order_anomalies", "created_at"},
+		{"platform_configs", "updated_at"},
+		{"login_attempts", "first_fail_at"},
+		{"login_attempts", "last_fail_at"},
+		{"login_attempts", "locked_until"},
+		{"login_attempts", "updated_at"},
+		{"audit_logs", "created_at"},
+		{"alerts", "created_at"},
+		{"messages", "created_at"},
+		{"messages", "read_at"},
+		{"verification_codes", "created_at"},
+		{"verification_codes", "expires_at"},
+	}
+	for _, t := range targets {
+		// 表或列不存在时跳过（旧库可能根本没有这张表）。
+		has, err := columnExists(db, t.table, t.col)
+		if err != nil {
+			return err
+		}
+		if !has {
+			continue
+		}
+		// 只转换「能解析成时间」且「还不是 UTC 格式」的值。
+		// strftime 对无法解析的输入返回 NULL，所以用 IS NOT NULL 过滤，
+		// 避免把非法值写成 NULL。
+		stmt := fmt.Sprintf(`UPDATE %s SET %s=strftime('%%Y-%%m-%%dT%%H:%%M:%%SZ', %s)
+			WHERE %s<>'' AND %s IS NOT NULL
+			  AND strftime('%%Y-%%m-%%dT%%H:%%M:%%SZ', %s)<>%s`,
+			t.table, t.col, t.col, t.col, t.col, t.col, t.col)
+		if _, err = db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate timestamps %s.%s: %w", t.table, t.col, err)
+		}
+	}
+	return nil
 }
 
 // migrateColumns 为旧库补齐新增列，SQLite 的 CREATE TABLE IF NOT EXISTS 不会改已存在的表。
@@ -374,6 +772,35 @@ func migrateColumns(db *sql.DB) error {
 		// 结算失败重试退避
 		{"orders", "settle_retry_at", "TEXT NOT NULL DEFAULT ''"},
 		{"orders", "settle_attempts", "INTEGER NOT NULL DEFAULT 0"},
+		// 自助注册标记：用户自己验证过手机号所有权的账号才允许被租户拉走。
+		{"users", "self_registered", "INTEGER NOT NULL DEFAULT 0"},
+		// 枪端设备上报状态（0x13）：留痕桩端原始状态与故障码
+		{"guns", "device_status", "TEXT NOT NULL DEFAULT ''"},
+		{"guns", "fault_code", "TEXT NOT NULL DEFAULT ''"},
+		{"guns", "last_report_at", "TEXT NOT NULL DEFAULT ''"},
+		// 桩健康度与固件版本
+		{"piles", "firmware_version", "TEXT NOT NULL DEFAULT ''"},
+		{"piles", "health", "INTEGER NOT NULL DEFAULT 100"},
+		{"piles", "fault_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"piles", "fault_note", "TEXT NOT NULL DEFAULT ''"},
+		// 桩端上报金额 / 停止原因 / 故障码（用于与平台账单对账）
+		{"orders", "pile_amount_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "stop_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"orders", "gun_fault_code", "TEXT NOT NULL DEFAULT ''"},
+		// 场站联系方式 / 营业时间 / 坐标（地图距离排序）
+		{"stations", "contact_phone", "TEXT NOT NULL DEFAULT ''"},
+		{"stations", "business_hours", "TEXT NOT NULL DEFAULT ''"},
+		{"stations", "lng", "REAL NOT NULL DEFAULT 0"},
+		{"stations", "lat", "REAL NOT NULL DEFAULT 0"},
+		// 免单时长 / 起步价 / 封顶价
+		{"stations", "free_minutes", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "min_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"stations", "max_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
+		// 桩号尾 14 位物化列（resolvePile 走索引用）
+		{"piles", "device_no14", "TEXT NOT NULL DEFAULT ''"},
+		// 人工标记的运维状态（正常/故障/检修中）+ 额定功率
+		{"piles", "maintenance_status", "TEXT NOT NULL DEFAULT 'normal'"},
+		{"piles", "rated_power_kw", "REAL NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)
@@ -393,7 +820,7 @@ func migrateColumns(db *sql.DB) error {
 	// 否则「桩几小时后恢复联网就执行用户早已离开的启机指令」这个老问题
 	// 会通过历史数据继续存在。
 	_, _ = db.Exec(`UPDATE device_commands SET expires_at=? WHERE status='pending' AND (expires_at='' OR expires_at IS NULL)`,
-		time.Now().Add(time.Hour).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(time.Hour)))
 	// wallet_ledgers.biz_no 原为全局唯一：租户 A 抢先占用某单号后，
 	// 租户 B 的同号退款会命中幂等查询而被「吞掉」（用户实际收不到钱）。
 	// 改为租户内唯一。旧库的表级 UNIQUE 无法用 ALTER 改掉，需要重建表。
@@ -545,6 +972,11 @@ func migrateLedgerBizNoUnique(db *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	steps := []string{
+		// 这里**故意不加 REFERENCES**：旧库里 wallet_ledgers 常常引用
+		// 已不存在的 wallets / tenant_users（历史孤儿行），带着外键重建
+		// 会让 INSERT ... SELECT 直接失败，服务起不来。
+		// 外键由 v5 (migrateForeignKeys) 负责：它会先做孤儿自检，
+		// 数据干净才加约束，有孤儿就跳过并告警。
 		`CREATE TABLE wallet_ledgers_new (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tenant_id INTEGER NOT NULL,
@@ -672,8 +1104,17 @@ func columnExists(db *sql.DB, table, col string) (bool, error) {
 // 原实现硬编码 admin/admin123，且系统内没有任何改密入口，
 // 导致该口令永久有效、任何能访问端口的人都能以超管身份登录。
 // 现在改为：口令来自环境变量 ADMIN_INITIAL_PASSWORD；
-// 未设置时生成一次性随机口令并打印到启动日志（只出现一次，需立即保存并修改）。
-func seedSuperAdmin(db *sql.DB) error {
+// 未设置时生成一次性随机口令，写入**权限 0600 的文件**。
+//
+// 为什么写文件而不是打印到 stdout（P2「初始口令进 stdout」）：
+// 容器日志会被 docker logs / journald / 日志采集系统收走，
+// 往往长期留存在第三方系统里，等于把超管口令散播到平台之外。
+// 打印到 stdout 的那一刻，口令就已经离开了这台机器的安全边界。
+// 写文件 + 0600 权限把口令留在本地文件系统里，
+// 运维用 docker exec cat 一次即可，事后立刻删掉。
+//
+// 若连文件也写不了（目录只读），退回打印，但会明确警告。
+func seedSuperAdmin(db *sql.DB, cfg config.Config) error {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='super'`).Scan(&n); err != nil {
 		return err
@@ -718,14 +1159,57 @@ func seedSuperAdmin(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	if generated {
-		appLog.Printf("首次部署：已创建超级管理员 admin，一次性初始口令：%s（仅显示这一次，请立即登录并修改）", pwd)
-	} else {
+	if !generated {
 		appLog.Printf("首次部署：已创建超级管理员 admin，初始口令来自 ADMIN_INITIAL_PASSWORD，请登录后立即修改")
+		return nil
+	}
+	// 随机口令：写入 0600 权限的文件，不进 stdout。
+	if path, werr := writeInitialPasswordFile(cfg.DBPath, pwd); werr == nil {
+		appLog.Printf("首次部署：已创建超级管理员 admin，一次性初始口令已写入 %s"+
+			"（权限 0600，仅显示这一次；请立即登录修改并删除该文件）", path)
+	} else {
+		// 写不了文件只能退回打印，但要明确警告这是妥协方案。
+		appLog.Printf("警告：初始口令文件写入失败（%v）。"+
+			"一次性初始口令：%s（仅显示这一次，请立即登录并修改）", werr, pwd)
 	}
 	return nil
 }
 
+// writeInitialPasswordFile 把一次性初始口令写入数据库同目录下的
+// initial-admin-password.txt，权限 0600。
+//
+// 放在数据库同目录是因为运维一定知道这个路径（DB_PATH），
+// 不需要额外记「口令文件在哪」。写完不自动删除 ——
+// 自动删除会让运维还没来得及 cat 就丢出口令，只能重新生成。
+func writeInitialPasswordFile(dbPath, pwd string) (string, error) {
+	dir := filepath.Dir(dbPath)
+	if dir == "." || dir == "" {
+		dir = "."
+	}
+	path := filepath.Join(dir, "initial-admin-password.txt")
+	content := fmt.Sprintf("ChargingHub 平台超管初始口令（一次性，请立即登录修改并删除本文件）\n"+
+		"用户名：admin\n口令：%s\n生成时间：%s\n", pwd, now())
+	// 先写临时文件再改名，避免进程中断留下半截文件。
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	// Rename 保留原文件权限，但保险起见再显式设置一次。
+	_ = os.Chmod(path, 0o600)
+	return path, nil
+}
+
+// now 返回当前时刻的落库字符串。
+//
+// 统一走 internal/clock：UTC + 固定 `Z` 格式。
+// 早期这里用 time.Now().Format(time.RFC3339)，会把运行环境的本地时区
+// 烧进数据 —— 同一份代码在 CST 开发机与 UTC 容器里写出的字符串不同，
+// 而 SQLite 的时间比较是字典序比较，偏移不一致时比较结果就是错的。
+// 详见 internal/clock 的包注释。
 func now() string {
-	return time.Now().Format(time.RFC3339)
+	return clock.NowString()
 }

@@ -32,19 +32,30 @@ type TariffPeriod struct {
 // 分时时段表同样要快照：运营中途调整尖/峰/平/谷的时段划分或价格，
 // 不应改变已经开始的订单的计费口径。
 type TariffSnapshot struct {
-	Mode               string          `json:"mode"`
-	PriceCentsPerKWh   int64           `json:"priceCentsPerKwh"`
-	ServiceCentsPerKWh int64           `json:"serviceCentsPerKwh"`
-	LossPercent        float64         `json:"lossPercent"`
-	Periods            []TariffPeriod  `json:"periods,omitempty"`
+	Mode               string         `json:"mode"`
+	PriceCentsPerKWh   int64          `json:"priceCentsPerKwh"`
+	ServiceCentsPerKWh int64          `json:"serviceCentsPerKwh"`
+	LossPercent        float64        `json:"lossPercent"`
+	Periods            []TariffPeriod `json:"periods,omitempty"`
+	// 场站级计费规则同样在建单瞬间冻结。
+	//
+	// 与电价/服务费一样属于「按下单时的约定」：运营中途调整免单时长、
+	// 起步价或封顶价，不应改变已经开始的订单的计费口径。
+	// 老订单的快照 JSON 里没有这三个字段，反序列化为 0，即不生效 —— 
+	// 与「老订单回退读当前费率」的既有兼容策略一致。
+	FreeMinutes int   `json:"freeMinutes,omitempty"`
+	MinFeeCents int64 `json:"minFeeCents,omitempty"`
+	MaxFeeCents int64 `json:"maxFeeCents,omitempty"`
 }
 
 // loadStationTariff 读取场站当前的费率配置与分时时段表。
 func loadStationTariff(q querier, stationID int64) (TariffSnapshot, error) {
 	snap := TariffSnapshot{}
-	err := q.QueryRow(`SELECT tariff_mode,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent
+	err := q.QueryRow(`SELECT tariff_mode,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent,
+		COALESCE(free_minutes,0),COALESCE(min_fee_cents,0),COALESCE(max_fee_cents,0)
 		FROM stations WHERE id=?`, stationID).
-		Scan(&snap.Mode, &snap.PriceCentsPerKWh, &snap.ServiceCentsPerKWh, &snap.LossPercent)
+		Scan(&snap.Mode, &snap.PriceCentsPerKWh, &snap.ServiceCentsPerKWh, &snap.LossPercent,
+			&snap.FreeMinutes, &snap.MinFeeCents, &snap.MaxFeeCents)
 	if err != nil {
 		return snap, err
 	}
@@ -98,6 +109,9 @@ type ChargeBreakdown struct {
 	BilledEnergyWh  int64           `json:"billedEnergyWh"`
 	LossPercent     float64         `json:"lossPercent"`
 	LossEnergyWh    int64           `json:"lossEnergyWh"`
+	// FeeAdjust 场站级计费规则（免单/起步/封顶）的调整记录，
+	// 写入 tariff_detail 便于运营对账「这笔为什么是这个价」。
+	FeeAdjust FeeAdjust `json:"feeAdjust,omitempty"`
 }
 
 // ChargeSegment 单个计费段的明细。
@@ -300,10 +314,10 @@ func calcCharge(db *sql.DB, orderID, energyWh int64, snap TariffSnapshot) (Charg
 
 	// 先算出各段的表计电量与适用价格，再统一做计费电量分配与取整。
 	type rawSeg struct {
-		delta       int64
-		price, svc  int64
-		name        string
-		from, to    string
+		delta      int64
+		price, svc int64
+		name       string
+		from, to   string
 	}
 	raw := make([]rawSeg, 0, len(snaps))
 	base := snaps[0].CumulativeWh

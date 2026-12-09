@@ -2,7 +2,9 @@ package app
 
 import (
 	"database/sql"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +53,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	ip := a.clientIP(r)
 	if blocked, remain := a.checkLoginAllowed(loginKey, ip); blocked {
 		a.logf("login rejected reason=locked user=%s ip=%s remain=%ds", req.Username, ip, remain)
+		a.auditRequest(r, auditLoginFailed, "login:"+loginKey, "locked, remain="+itoa(remain)+"s")
 		writeErr(w, fail(429, loginLockedMessage(remain)))
 		return
 	}
@@ -90,6 +93,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		// 否则本分支耗时与「账号不存在」分支不同，会泄露歧义输入的存在性。
 		verifyLoginPassword("", req.Password)
 		a.recordLoginFailure(loginKey, ip)
+		a.auditRequest(r, auditLoginFailed, "login:"+loginKey, "ambiguous identifier")
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	case phoneErr == nil:
@@ -104,6 +108,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		// 绝不能在这里直接 return —— 提前返回会让本分支快上百倍。
 		verifyLoginPassword("", req.Password)
 		a.recordLoginFailure(loginKey, ip)
+		a.auditRequest(r, auditLoginFailed, "login:"+loginKey, "unknown account")
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	}
@@ -112,6 +117,11 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	passwordOK := verifyLoginPassword(hash, req.Password)
 	if !passwordOK || status != "active" {
 		a.recordLoginFailure(loginKey, ip)
+		reason := "wrong password"
+		if passwordOK && status != "active" {
+			reason = "account disabled"
+		}
+		a.auditRequest(r, auditLoginFailed, "login:"+loginKey, reason)
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	}
@@ -189,9 +199,14 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	var token string
 	err = a.DB.QueryRow(`SELECT token FROM sessions WHERE user_id=? AND device_id=? LIMIT 1`, userID, req.DeviceID).Scan(&token)
-	expires := time.Now().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	expires := clock.Format2(clock.Now().Add(7 * 24 * time.Hour))
 	if err == sql.ErrNoRows {
 		token = randomHex(32)
+		if token == "" {
+			a.mu.Unlock()
+			writeErr(w, fail(500, "随机数生成失败，请稍后重试"))
+			return
+		}
 		_, err = a.DB.Exec(`INSERT INTO sessions(token,user_id,tenant_id,tenant_user_id,role,device_id,ip,ua,created_at,last_active,expires_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, token, userID, tenantID, tenantUserID, effectiveRole, req.DeviceID,
 			r.RemoteAddr, r.UserAgent(), now(), now(), expires)
@@ -209,6 +224,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		"token": token, "role": effectiveRole, "tenantId": tenantID,
 		"user": map[string]any{"id": userID, "phone": phone, "email": email, "name": name},
 	})
+	// 登录成功也要入审计：出安全事件时需要知道「谁在什么时间登录过」。
+	a.auditRequest(r, auditLogin, "user:"+itoa64(userID),
+		"role="+effectiveRole+" tenant="+itoa64(tenantID))
 }
 
 func (a *App) me(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +243,9 @@ func (a *App) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
-	_, _ = a.DB.Exec(`DELETE FROM sessions WHERE token=?`, current(r).Token)
+	s := current(r)
+	_, _ = a.DB.Exec(`DELETE FROM sessions WHERE token=?`, s.Token)
+	a.auditRequest(r, auditLogout, "user:"+itoa64(s.UserID), "")
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -279,18 +299,48 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, fail(400, "请指定租户"))
 			return
 		}
+		// 必须先确认租户真实存在。
+		// 否则 tenant_users 会插进一条指向不存在租户的关联：
+		// 有外键约束时这是一条 FOREIGN KEY 失败（500，用户看不懂），
+		// 没有外键约束时则是一条永远查不出来的孤儿关联。
+		// 两种都不是「租户不存在」该有的样子。
+		var tenantName string
+		if err := a.DB.QueryRow(`SELECT name FROM tenants WHERE id=?`, req.TenantID).Scan(&tenantName); err != nil {
+			if isNoRows(err) {
+				writeErr(w, fail(404, "指定的租户不存在"))
+				return
+			}
+			writeErr(w, err)
+			return
+		}
 		tenantID = req.TenantID
-		if req.Role == "tenant_admin" || req.Role == "user" {
+		if req.Role == "tenant_admin" || req.Role == "user" || req.Role == "operator" {
+			// operator 是独立角色（P1-20）：可操作设备/订单，但不能充值退款、
+			// 不能改租户配置。此前它被静默归一成 tenant_admin，
+			// 导致「谁都能充值退款」的实际权限远大于配置上的角色定义。
 			role = req.Role
-		} else if req.Role == "operator" {
-			// operator 已并入 tenant_admin，不再创建操作员角色。
-			role = "tenant_admin"
 		}
 	}
 
 	var userID int64
 	existingUser := false
-	err := a.DB.QueryRow(`SELECT id FROM users WHERE phone=?`, req.Phone).Scan(&userID)
+	// globalRole 是目标手机号对应账号的**全局**角色。
+	//
+	// 为什么要取：平台超管是全局主档里的 role='super'，不属于任何租户。
+	// 早期实现只看 tenant_users 里的关联数，而超管的关联数恒为 0
+	// → 「二次确认」整段被跳过 → 任何租户管理员都能把平台超管拉进自己租户，
+	// 之后该超管账号就能以租户身份登录（甚至拿到 tenant_admin 角色）。
+	//
+	// 用 sql.NullString 读取：users.role 允许为 NULL（历史数据 / 手工导入的行），
+	// 直接 Scan 到 string 会在遇到 NULL 时报「converting NULL to string is unsupported」。
+	globalRole := ""
+	var roleNull sql.NullString
+	var selfRegistered int
+	err := a.DB.QueryRow(`SELECT id,role,self_registered FROM users WHERE phone=?`, req.Phone).
+		Scan(&userID, &roleNull, &selfRegistered)
+	if roleNull.Valid {
+		globalRole = roleNull.String
+	}
 	if err == sql.ErrNoRows {
 		if req.Password == "" {
 			writeErr(w, fail(400, "首次创建用户必须设置密码"))
@@ -333,14 +383,49 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 		existingUser = true
 	}
 
-	// 跨租户复用同一手机号：需完整输入一次手机号确认，防止误把他人加到本租户。
-	// 确认校验必须发生在任何写操作之前 —— 否则即使这里返回 409，
-	// 上面/下面的邮箱改写也已经生效，别人的通知邮件会被投递到攻击者邮箱。
-	if role == "user" {
+	// 平台级账号（role='super'）不得被拉入任何租户（P1-8）。
+	//
+	// 无论调用方是超管还是租户管理员，这条都成立：超管是平台级身份，
+	// 把它挂到某个租户下会让同一份凭据同时拥有平台权限与租户权限，
+	// 租户管理员也就能借「拉超管进租户」这条路径影响平台级数据。
+	if globalRole == "super" {
+		writeErr(w, fail(409, "该手机号是平台超管账号，不能加入租户"))
+		return
+	}
+
+	// 跨租户复用已存在的手机号：必须是**平台超管**才能操作（P1-11）。
+	//
+	// 早期实现用「再打一遍手机号」作为确认。这不是所有权证明：
+	// 手机号是公开信息（桩屏、二维码、账单上都有），攻击者只要知道
+	// 别人的号码就能把它拉进自己租户，从而枚举出该用户的姓名与邮箱
+	// （createUser 的响应会回显姓名），并让自己成为该用户在本租户的
+	// 管理者。
+	//
+	// 现在的规则：
+	//   - **自助注册账号**（self_registered=1，用户自己验证过手机号）：
+	//     租户管理员可以直接挂到自己租户 —— 这正是自助注册要解决的场景，
+	//     用户已经证明过手机号是自己的，运营只需要开通。
+	//   - **其它已有账号**（平台创建 / 其它租户创建）：
+	//     只有平台超管能操作。租户管理员拿到 403。
+	if existingUser && current(r).Role != "super" && selfRegistered != 1 {
+		writeErr(w, fail(403, "该手机号已是平台账号，不能由租户直接添加；请让用户自行注册或联系平台超管"))
+		return
+	}
+
+	// 自助注册账号一旦被某个租户开通，就**锁定**在该租户。
+	//
+	// 否则「自助注册」会变成新的越权入口：任何租户管理员都能把一个
+	// 已注册但尚未开通的用户拉到自己租户，成为其管理者。
+	// 真正的跨租户迁移只能由平台超管执行。
+	if existingUser && current(r).Role != "super" {
 		var otherTenants int
-		_ = a.DB.QueryRow(`SELECT COUNT(*) FROM tenant_users WHERE user_id=? AND tenant_id<>?`, userID, tenantID).Scan(&otherTenants)
-		if otherTenants > 0 && strings.TrimSpace(req.ConfirmPhone) != req.Phone {
-			writeErr(w, fail(409, "该手机号已在其他租户存在，请再次完整输入手机号 "+req.Phone+" 以确认创建"))
+		if err = a.DB.QueryRow(`SELECT COUNT(*) FROM tenant_users WHERE user_id=? AND tenant_id<>?`,
+			userID, tenantID).Scan(&otherTenants); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if otherTenants > 0 {
+			writeErr(w, fail(403, "该用户已归属其它租户，跨租户开通需平台超管操作"))
 			return
 		}
 	}
@@ -349,22 +434,31 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	// 非超管不得改动 —— 否则租户 A 的管理员能把租户 B 用户的邮箱改掉。
 	if existingUser && req.Email != "" {
 		if current(r).Role != "super" {
-			writeErr(w, fail(403, "邮箱为全局信息，仅平台超管可修改"))
-			return
-		}
-		// 邮箱全局唯一：撞车时给出明确提示，而不是抛 SQLite 约束错误。
-		taken, terr := a.emailTakenBy(req.Email, userID)
-		if terr != nil {
-			writeErr(w, terr)
-			return
-		}
-		if taken {
-			writeErr(w, fail(409, "该邮箱已被其他账号使用"))
-			return
-		}
-		if _, _ = a.DB.Exec(`UPDATE users SET email=? WHERE id=?`, req.Email, userID); err != nil {
-			writeErr(w, err)
-			return
+			// 租户开通自助注册账号时，前端表单里可能仍带着邮箱。
+			// 邮箱是全局主档，租户无权改动 —— 但这不该把整个开通流程卡死，
+			// 所以这里静默忽略输入的邮箱（不修改、不报错）。
+			req.Email = ""
+		} else {
+			// 邮箱全局唯一：撞车时给出明确提示，而不是抛 SQLite 约束错误。
+			taken, terr := a.emailTakenBy(req.Email, userID)
+			if terr != nil {
+				writeErr(w, terr)
+				return
+			}
+			if taken {
+				writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+				return
+			}
+			if _, uerr := a.DB.Exec(`UPDATE users SET email=? WHERE id=?`, req.Email, userID); uerr != nil {
+				// 唯一索引冲突（并发下另一个请求先写入了同一邮箱）也回 409，
+				// 不能落到 500 —— 那会让运营以为系统故障。
+				if uniqueViolation(uerr) {
+					writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+					return
+				}
+				writeErr(w, uerr)
+				return
+			}
 		}
 	}
 
@@ -395,7 +489,23 @@ func (a *App) listUsers(w http.ResponseWriter, r *http.Request) {
 		query += ` AND tu.tenant_id=?`
 		args = append(args, s.TenantID)
 	}
-	query += ` ORDER BY tu.id DESC`
+	// 分页：先取总数再取当页数据。
+	// 总数单独查是因为带 JOIN 的 COUNT 与主查询的 WHERE 条件必须完全一致，
+	// 复制一份 WHERE 容易走样（少一个条件 → 总数偏大，分页出现空页）。
+	baseWhere := ` WHERE (u.phone LIKE ? OR u.name LIKE ?)`
+	countQuery := `SELECT COUNT(*) FROM tenant_users tu JOIN users u ON u.id=tu.user_id
+		LEFT JOIN tenants t ON t.id=tu.tenant_id
+		LEFT JOIN wallets w ON w.tenant_user_id=tu.id AND w.tenant_id=tu.tenant_id` + baseWhere
+	countArgs := []any{keyword, keyword}
+	if s.Role != "super" {
+		countQuery += ` AND tu.tenant_id=?`
+		countArgs = append(countArgs, s.TenantID)
+	}
+	total := countRows(a.DB, countQuery, countArgs...)
+
+	limit, offset := pageParams(r, 200, 1000)
+	query += ` ORDER BY tu.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := a.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, err)
@@ -414,7 +524,7 @@ func (a *App) listUsers(w http.ResponseWriter, r *http.Request) {
 			"name": name, "status": status, "role": role, "balanceCents": balance,
 			"tenantId": tenantID, "tenantName": tenantName})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
@@ -428,8 +538,22 @@ func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if req.Status == "" {
-		req.Status = "active"
+	// 状态取值域白名单（P2）。
+	//
+	// 此前 status 是任意字符串：写入 "Active"（大写 A）会让
+	// `status != "active"` 的判定成立 → 用户被当成停用，
+	// 但界面上显示的是一个谁也看不懂的值，且没有任何提示。
+	// 停用账号的合法取值统一为 disabled / inactive。
+	if req.Status != "" && !userStatuses[req.Status] {
+		writeErr(w, fail(400, "用户状态取值非法（只能是 active / disabled / inactive）"))
+		return
+	}
+	// 「未提交状态」与「显式提交状态」必须能区分：
+	// 早期实现把空状态补成 active，于是任何一次编辑用户资料
+	// 都会把已停用的用户重新启用。
+	statusArg := req.Status
+	if statusArg == "" {
+		statusArg = "-"
 	}
 	s := current(r)
 	// 非超管只能操作本租户关联的用户：先校验归属，避免越权改他人全局主档。
@@ -463,21 +587,31 @@ func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if _, err = a.DB.Exec(`UPDATE users SET email=?,name=?,status=? WHERE id=?`, req.Email, req.Name, req.Status, id); err != nil {
+		// 状态为空时保持原状（statusArg='-' 表示不写）。
+		if _, err = a.DB.Exec(`UPDATE users SET email=?,name=?,status=CASE WHEN ?='-' THEN status ELSE ? END WHERE id=?`,
+			req.Email, req.Name, statusArg, statusArg, id); err != nil {
+			if uniqueViolation(err) {
+				writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+				return
+			}
 			writeErr(w, err)
 			return
 		}
 	}
 	if globalWritable {
-		_, err = a.DB.Exec(`UPDATE tenant_users SET status=? WHERE user_id=?`, req.Status, id)
+		_, err = a.DB.Exec(`UPDATE tenant_users SET status=CASE WHEN ?='-' THEN status ELSE ? END WHERE user_id=?`,
+			statusArg, statusArg, id)
 	} else {
-		_, err = a.DB.Exec(`UPDATE tenant_users SET status=? WHERE user_id=? AND tenant_id=?`, req.Status, id, s.TenantID)
+		_, err = a.DB.Exec(`UPDATE tenant_users SET status=CASE WHEN ?='-' THEN status ELSE ? END WHERE user_id=? AND tenant_id=?`,
+			statusArg, statusArg, id, s.TenantID)
 	}
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if req.Status != "active" {
+	// 停用（显式传入非 active 状态）才踢会话；
+	// 未提交状态（statusArg='-'）时不能踢，否则「编辑用户备注」就把人踢了。
+	if statusArg != "-" && statusArg != "active" {
 		if globalWritable {
 			_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
 		} else {
@@ -485,8 +619,14 @@ func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
 			_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=? AND tenant_id=?`, id, s.TenantID)
 		}
 	}
-	a.logf("user updated id=%d by role=%s tenant=%d status=%s", id, s.Role, s.TenantID, req.Status)
+	a.logf("user updated id=%d by role=%s tenant=%d status=%s", id, s.Role, s.TenantID, statusArg)
+	a.auditRequest(r, auditUser, "user:"+itoa64(id), "status="+statusArg+" name="+req.Name)
 	writeJSON(w, http.StatusOK, true)
+}
+
+// itoa64 把 int64 转成字符串（审计记录拼 target 用）。
+func itoa64(v int64) string {
+	return strconv.FormatInt(v, 10)
 }
 
 type tenantReq struct {
@@ -499,7 +639,9 @@ type tenantReq struct {
 }
 
 func (a *App) listTenants(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.DB.Query(`SELECT id,name,status,created_at FROM tenants ORDER BY id DESC`)
+	total := countRows(a.DB, `SELECT COUNT(*) FROM tenants`)
+	limit, offset := pageParams(r, 200, 1000)
+	rows, err := a.DB.Query(`SELECT id,name,status,created_at FROM tenants ORDER BY id DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -515,7 +657,7 @@ func (a *App) listTenants(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, map[string]any{"id": id, "name": name, "status": status, "createdAt": created})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writePaged(w, total, limit, offset, out)
 }
 
 func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
@@ -604,7 +746,14 @@ func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, fail(409, "该邮箱已被其他账号使用"))
 			return
 		}
-		_, _ = tx.Exec(`UPDATE users SET email=? WHERE id=?`, req.AdminEmail, adminID)
+		if _, uerr := tx.Exec(`UPDATE users SET email=? WHERE id=?`, req.AdminEmail, adminID); uerr != nil {
+			if uniqueViolation(uerr) {
+				writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+				return
+			}
+			writeErr(w, uerr)
+			return
+		}
 	}
 
 	if _, err = tx.Exec(`INSERT INTO tenant_users(tenant_id,user_id,role,status,created_at) VALUES(?,?,?,?,?)`,
@@ -632,12 +781,26 @@ func (a *App) updateTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if req.Status == "" {
-		req.Status = "active"
+	// 状态白名单 + 「未提交则保持原状」：租户停用是运营的关键动作，
+	// 不能因为改了个名字就把停服状态冲掉。
+	if req.Status != "" && !tenantStatuses[req.Status] {
+		writeErr(w, fail(400, "租户状态取值非法（只能是 active / disabled / suspended）"))
+		return
 	}
-	if _, err = a.DB.Exec(`UPDATE tenants SET name=?,status=? WHERE id=?`, req.Name, req.Status, id); err != nil {
+	statusArg := req.Status
+	if statusArg == "" {
+		statusArg = "-"
+	}
+	nameArg := req.Name
+	if nameArg == "" {
+		nameArg = "-"
+	}
+	if _, err = a.DB.Exec(`UPDATE tenants SET name=CASE WHEN ?='-' THEN name ELSE ? END,
+		status=CASE WHEN ?='-' THEN status ELSE ? END WHERE id=?`,
+		nameArg, nameArg, statusArg, statusArg, id); err != nil {
 		writeErr(w, err)
 		return
 	}
+	a.auditRequest(r, auditTenant, "tenant:"+itoa64(id), "status="+statusArg)
 	writeJSON(w, http.StatusOK, true)
 }

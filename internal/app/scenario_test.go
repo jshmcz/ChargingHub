@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -73,7 +74,7 @@ func newScenarioEnv(t *testing.T) *scenarioEnv {
 	// 桩：在线、启用；两把枪
 	// last_seen_at 必须是「当前时间」——markOfflinePiles 按心跳超时把桩标记为 offline，
 	// 用固定的旧时间戳会让所有依赖「桩在线」的场景失效。
-	nowTs := time.Now().Format(time.RFC3339)
+	nowTs := clock.NowString()
 	if _, err := db.Exec(`INSERT INTO piles(id,tenant_id,station_id,device_no,status,enabled,notify_enabled,last_seen_at,created_at)
 		VALUES(1,1,1,'32068400000001','online',1,1,?,?)`, nowTs, nowTs); err != nil {
 		t.Fatal(err)
@@ -117,8 +118,8 @@ func newScenarioEnv(t *testing.T) *scenarioEnv {
 
 // walletState 读取钱包快照。
 type walletState struct {
-	Balance  int64
-	Frozen   int64
+	Balance   int64
+	Frozen    int64
 	Available int64
 }
 
@@ -236,8 +237,8 @@ func (e *scenarioEnv) sessionToken(s Session) string {
 	_, err := e.db.Exec(`INSERT INTO sessions(token,user_id,tenant_id,tenant_user_id,role,device_id,ip,ua,created_at,last_active,expires_at)
 		VALUES(?,?,?,?,?,?,'127.0.0.1','scenario-test',?,?,?)`,
 		token, s.UserID, s.TenantID, s.TenantUserID, s.Role, "scenario",
-		time.Now().Format(time.RFC3339), time.Now().Format(time.RFC3339),
-		time.Now().Add(24*time.Hour).Format(time.RFC3339))
+		clock.NowString(), clock.NowString(),
+		clock.Format2(clock.Now().Add(24*time.Hour)))
 	if err != nil {
 		e.t.Fatalf("create session: %v", err)
 	}
@@ -624,7 +625,7 @@ func TestScenarioChargeFullLifecycle(t *testing.T) {
 	// 模拟 0x3B 交易落库（设备网关负责，这里直接写最终态）
 	// 10 度电：电费 100*10000/1000=1000 分，服务费 20*10000/1000=200 分 → 1200 分
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=10000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	_, _ = e.db.Exec(`UPDATE guns SET status='idle' WHERE id=?`, e.gunID)
 
 	if err := e.app.settleOrder(orderID); err != nil {
@@ -775,7 +776,7 @@ func TestScenarioOverdraftLimit(t *testing.T) {
 	// 100 度电：电费 100×100=10000 分 + 服务费 100×20=2000 分 = 12000 分。
 	// 余额只有 100 分，会透支 11900 分，但未超全局默认上限 20000 分 → 应允许透支。
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=100000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	if err := e.app.settleOrder(orderID); err != nil {
 		t.Fatalf("透支在额度内应结算成功: %v", err)
 	}
@@ -791,7 +792,7 @@ func TestScenarioOverdraftLimit(t *testing.T) {
 	_, _ = e.db.Exec(`DELETE FROM wallet_ledgers WHERE kind='consume'`)
 	_, _ = e.db.Exec(`UPDATE orders SET energy_wh=1000000 WHERE id=?`, orderID) // 1000 度 → 100000 分
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	err := e.app.settleOrder(orderID)
 	if err == nil {
 		t.Fatalf("超透支上限应结算失败")
@@ -822,7 +823,7 @@ func TestScenarioReservationAutoStart(t *testing.T) {
 	}
 	// 手动把预约时间拨到过去
 	_, _ = e.db.Exec(`UPDATE reservations SET start_at=? WHERE status='pending'`,
-		time.Now().Add(-time.Minute).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(-time.Minute)))
 
 	e.app.schedulerTick()
 
@@ -857,7 +858,7 @@ func TestScenarioReservationFailsWhenOffline(t *testing.T) {
 	body := fmt.Sprintf(`{"stationId":1,"gunId":%d,"userId":%d}`, e.gunID, e.userID)
 	e.call(e.adminSession, http.MethodPost, "/api/reservations", body)
 	_, _ = e.db.Exec(`UPDATE reservations SET start_at=? WHERE status='pending'`,
-		time.Now().Add(-time.Minute).Format(time.RFC3339))
+		clock.Format2(clock.Now().Add(-time.Minute)))
 	_, _ = e.db.Exec(`UPDATE piles SET status='offline' WHERE id=1`)
 
 	e.app.schedulerTick()
@@ -889,7 +890,7 @@ func TestScenarioWatchdogReapsStaleOrder(t *testing.T) {
 	e.startCharge(e.gunID)
 	orderID := e.lastOrderID()
 	// 订单 1 小时前启动，此后无任何遥测
-	old := time.Now().Add(-time.Hour).Format(time.RFC3339)
+	old := clock.Format2(clock.Now().Add(-time.Hour))
 	_, _ = e.db.Exec(`UPDATE orders SET start_at=?,last_report_at='' WHERE id=?`, old, orderID)
 	_, _ = e.db.Exec(`UPDATE piles SET status='offline' WHERE id=1`)
 
@@ -923,7 +924,7 @@ func TestScenarioReconciliationAlwaysBalances(t *testing.T) {
 	}
 	orderID := e.lastOrderID()
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',energy_final=1,end_at=?,energy_wh=20000 WHERE id=?`,
-		time.Now().Format(time.RFC3339), orderID)
+		clock.NowString(), orderID)
 	_, _ = e.db.Exec(`UPDATE guns SET status='idle' WHERE id=?`, e.gunID)
 	if err := e.app.settleOrder(orderID); err != nil {
 		t.Fatalf("settle: %v", err)

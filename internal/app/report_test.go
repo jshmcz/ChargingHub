@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +23,7 @@ func TestDashboardStatsNotCappedByListLimit(t *testing.T) {
 	// 的当日零点起算，写死日期的测试一过零点就会失败（today orders=0）。
 	loc := time.FixedZone("CST", 8*3600)
 	now := time.Now().In(loc)
-	todayNoon := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc).Format(time.RFC3339)
+	todayNoon := clock.Format2(time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc))
 	_, _ = db.Exec(`UPDATE orders SET amount_cents=100,energy_wh=1000,start_at=? WHERE id<=600`,
 		todayNoon)
 
@@ -161,13 +162,13 @@ func TestExportOrdersCSV(t *testing.T) {
 // 导出的字段必须做防护。
 func TestCSVFieldPreventsFormulaInjection(t *testing.T) {
 	cases := map[string]string{
-		"=1+1":       "'=1+1",
-		"@SUM(A1)":   "'@SUM(A1)",
-		"+cmd":       "'+cmd",
-		"-cmd":       "'-cmd",
+		"=1+1":     "'=1+1",
+		"@SUM(A1)": "'@SUM(A1)",
+		"+cmd":     "'+cmd",
+		"-cmd":     "'-cmd",
 		"正常文本":     "正常文本",
-		"a,b":        `"a,b"`,
-		`say "hi"`:   `"say ""hi"""`,
+		"a,b":      `"a,b"`,
+		`say "hi"`: `"say ""hi"""`,
 	}
 	for in, want := range cases {
 		if got := csvField(in); got != want {

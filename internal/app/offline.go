@@ -1,6 +1,7 @@
 package app
 
 import (
+	"github.com/jshmcz/ChargingHub/internal/clock"
 	"time"
 )
 
@@ -17,13 +18,42 @@ const pileOfflineTimeout = 3 * time.Minute
 // 注意：这里只改设备连通状态（status），绝不碰运营启用状态（enabled）——
 // 一台掉线的桩依然可能是「启用」的，运营要能区分「设备离线」和「桩已停用」。
 func (a *App) markOfflinePiles() {
-	cutoff := time.Now().Add(-pileOfflineTimeout).Format(time.RFC3339)
+	cutoff := clock.Format2(clock.Now().Add(-pileOfflineTimeout))
+	// 先取出本轮要转离线的桩（含租户与桩号），用于产生告警。
+	//
+	// 为什么要单独查一遍：UPDATE 只返回影响行数，拿不到「是哪几台桩」。
+	// 而告警必须带上 device_no 与 tenant_id，运营才知道是哪台桩掉了。
+	offline := make([]struct {
+		tenantID int64
+		deviceNo string
+	}, 0)
+	rows, err := a.DB.Query(`SELECT id,tenant_id,device_no FROM piles
+		WHERE status='online' AND last_seen_at<>'' AND last_seen_at<?`, cutoff)
+	if err == nil {
+		for rows.Next() {
+			var id, tenantID int64
+			var deviceNo string
+			if rows.Scan(&id, &tenantID, &deviceNo) == nil {
+				offline = append(offline, struct {
+					tenantID int64
+					deviceNo string
+				}{tenantID, deviceNo})
+			}
+		}
+		rows.Close()
+	}
 	res, err := a.DB.Exec(`UPDATE piles SET status='offline' WHERE status='online' AND last_seen_at<>'' AND last_seen_at<?`, cutoff)
 	if err != nil {
 		return
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		a.logf("piles marked offline: %d (no heartbeat for over %s)", n, pileOfflineTimeout)
+		// 每台掉线的桩产生一条告警（raiseAlert 内部有 30 分钟去重窗口，
+		// 不会因为每 10 秒一轮的调度而刷屏）。
+		for _, p := range offline {
+			a.raiseAlert(p.tenantID, alertLevelWarn, "pile_offline", "充电桩离线",
+				"充电桩 "+p.deviceNo+" 已超过 "+pileOfflineTimeout.String()+" 未上报心跳，请检查网络与桩体供电。", p.deviceNo)
+		}
 	}
 	// 注意：这里**不**直接把枪置为空闲。
 	//

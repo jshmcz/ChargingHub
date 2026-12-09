@@ -160,6 +160,7 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 	// 改密后所有旧会话失效，用户需要重新登录。
 	_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, s.UserID)
 	a.logf("password changed for user=%d role=%s", s.UserID, s.Role)
+	a.auditRequest(r, auditPassword, "user:"+itoa64(s.UserID), "self service")
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -232,5 +233,6 @@ func (a *App) resetPassword(w http.ResponseWriter, r *http.Request) {
 		_, _ = a.DB.Exec(`DELETE FROM sessions WHERE user_id=? AND tenant_id=?`, id, s.TenantID)
 	}
 	a.logf("password reset for user=%d by role=%s tenant=%d", id, s.Role, s.TenantID)
+	a.auditRequest(r, auditPasswordReset, "user:"+itoa64(id), "by role="+s.Role)
 	writeJSON(w, http.StatusOK, true)
 }
