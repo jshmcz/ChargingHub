@@ -84,7 +84,9 @@ func writeErr(w http.ResponseWriter, err error) {
 	if errors.As(err, &ae) {
 		code = ae.code
 		msg = ae.msg
-		if code == 401 || code == 403 || code == 404 || code == 409 {
+		// 429 是登录限流的标准状态码，必须原样透出，
+		// 否则前端拿到的会是 400，语义与监控告警都会失真。
+		if code == 401 || code == 403 || code == 404 || code == 409 || code == 429 {
 			status = code
 		} else {
 			status = http.StatusBadRequest

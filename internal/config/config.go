@@ -28,9 +28,39 @@ type Config struct {
 	// 也启动不了，订单还永远不会进入结算流程。
 	// 超过此时限仍无任何上报的订单会被判定为异常结束并收口。
 	ChargeStaleMinutes int
+	// LoginMaxAccountFails 单个登录名连续失败次数上限，超过后锁定该登录名。
+	//
+	// 计数键是**用户输入的登录名**而不是解析出的 userID，这样「账号不存在」
+	// 与「账号存在」的行为完全一致，消除账号枚举信道。
+	LoginMaxAccountFails int
+	// LoginMaxIPFails 同一来源 IP 的失败次数上限，超过后锁定该 IP。
+	//
+	// 这是账号维度的补充：挡的是「一个 IP 换着账号批量试口令」（喷洒攻击）。
+	// 置 0 可关闭该维度。
+	LoginMaxIPFails int
+	// LoginLockMinutes 账号/IP 被锁定后的持续时长（分钟）。
+	LoginLockMinutes int
+	// LoginFailWindowMinutes 失败计数的统计窗口（分钟）。
+	//
+	// 距上次失败超过该窗口，计数归零 —— 用户输错几次后过一段时间再输错，
+	// 不会因为「历史累计」被突然锁住。
+	LoginFailWindowMinutes int
+	// TrustProxy 是否信任 X-Forwarded-For / X-Real-IP。
+	//
+	// 默认关闭：直连部署时这些头可被客户端任意伪造，采信它等于让攻击者
+	// 随意切换「来源 IP」绕过 IP 维度限流。部署在 Nginx 等反代之后时才应开启。
+	TrustProxy bool
 	// Version 应用版本号，随构建注入。
 	Version string
 }
+
+// 登录限流的默认取值。config 与 app 两侧共用，避免出现「配置缺省 vs 代码兜底」不一致。
+const (
+	DefaultLoginMaxAccountFails    = 5
+	DefaultLoginMaxIPFails         = 20
+	DefaultLoginLockMinutes        = 15
+	DefaultLoginFailWindowMinutes  = 15
+)
 
 // devSecretKey 是开发用的默认密钥。生产环境用它启动会直接失败，
 // 因为 SMTP 密码等敏感数据都用它派生 AES 密钥，泄露等同于凭据泄露。
@@ -53,6 +83,11 @@ func Load() Config {
 		CORSOrigin:           env("CORS_ORIGIN", ""),
 		AllowInsecureSecret:  strings.EqualFold(env("ALLOW_INSECURE_SECRET", ""), "true"),
 		ChargeStaleMinutes:  envInt("CHARGE_STALE_MINUTES", 30),
+		LoginMaxAccountFails: envInt("LOGIN_MAX_ACCOUNT_FAILS", DefaultLoginMaxAccountFails),
+		LoginMaxIPFails:      envIntAllowZero("LOGIN_MAX_IP_FAILS", DefaultLoginMaxIPFails),
+		LoginLockMinutes:     envInt("LOGIN_LOCK_MINUTES", DefaultLoginLockMinutes),
+		LoginFailWindowMinutes: envInt("LOGIN_FAIL_WINDOW_MINUTES", DefaultLoginFailWindowMinutes),
+		TrustProxy:           strings.EqualFold(env("TRUST_PROXY", ""), "true"),
 		Version:              env("APP_VERSION", "dev"),
 	}
 	if err := cfg.validate(); err != nil {
@@ -99,6 +134,22 @@ func envInt(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+// envIntAllowZero 与 envInt 类似，但允许显式取 0。
+//
+// 用于「0 表示关闭该维度」的开关（如 LOGIN_MAX_IP_FAILS=0 关闭 IP 限流）。
+// 非法值仍然回落到 fallback。
+func envIntAllowZero(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
 		return fallback
 	}
 	return n

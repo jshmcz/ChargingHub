@@ -45,6 +45,16 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		req.DeviceID = "unknown"
 	}
 
+	// 登录限流：账号维度（防定向爆破）+ IP 维度（防喷洒攻击）。
+	// 必须在查库之前判定，锁定期间直接拒绝，不再消耗 bcrypt 与数据库查询。
+	loginKey := normalizeLoginKey(req.Username)
+	ip := a.clientIP(r)
+	if blocked, remain := a.checkLoginAllowed(loginKey, ip); blocked {
+		a.logf("login rejected reason=locked user=%s ip=%s remain=%ds", req.Username, ip, remain)
+		writeErr(w, fail(429, loginLockedMessage(remain)))
+		return
+	}
+
 	var userID int64
 	var hash, role, status, phone, email, name string
 	// 登录标识解析：手机号与邮箱**分别**精确查询。
@@ -74,7 +84,12 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case phoneErr == nil && emailErr == nil && byPhoneID != byEmailID:
-		// 输入同时是某个账号的手机号和另一个账号的邮箱：无法判定意图，拒绝。
+		// 输入同时是某个账号的邮箱和另一个账号的手机号：无法判定意图，拒绝。
+		// 这条路径对攻击者而言与「密码错误」是同一种失败，同样要计入失败计数。
+		// 仍要走一次 bcrypt（hash 为空 → 比对假哈希），
+		// 否则本分支耗时与「账号不存在」分支不同，会泄露歧义输入的存在性。
+		verifyLoginPassword("", req.Password)
+		a.recordLoginFailure(loginKey, ip)
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	case phoneErr == nil:
@@ -84,13 +99,26 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		userID, hash, role, status = byEmailID, byEmailHash, byEmailRole, byEmailStatus
 		phone, email, name = byEmailPhone, byEmailEmail, byEmailName
 	default:
+		// 账号不存在：hash 为空，verifyLoginPassword 会走一次等价耗时的假哈希比对，
+		// 让本分支与「密码错误」的响应时间不可区分（消除账号枚举侧信道）。
+		// 绝不能在这里直接 return —— 提前返回会让本分支快上百倍。
+		verifyLoginPassword("", req.Password)
+		a.recordLoginFailure(loginKey, ip)
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	}
-	if status != "active" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)) != nil {
+	// 校验口令。账号被停用时同样执行完整比对，
+	// 否则「停用账号」会因提前返回而比「正常账号」快，泄露账号存在性。
+	passwordOK := verifyLoginPassword(hash, req.Password)
+	if !passwordOK || status != "active" {
+		a.recordLoginFailure(loginKey, ip)
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	}
+	// 登录成功：清零该账号的失败计数。
+	// 不清 IP 维度的计数 —— 那代表「这个 IP 在乱试口令」，
+	// 一次成功登录不该把整个 IP 的失败痕迹洗掉。
+	a.clearLoginFailures(loginKey)
 
 	tenantID, tenantUserID, effectiveRole := int64(0), int64(0), role
 	if role != "super" {
@@ -266,6 +294,13 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	if err == sql.ErrNoRows {
 		if req.Password == "" {
 			writeErr(w, fail(400, "首次创建用户必须设置密码"))
+			return
+		}
+		// 口令强度：创建路径此前完全绕过校验，只有改密/重置才校验。
+		// 结果是「新建账号用运营随手敲的弱口令，改过的账号才是强口令」，
+		// 安全性取决于用户走哪条路。创建路径必须与改密路径同标准。
+		if err = validatePasswordStrength(req.Password); err != nil {
+			writeErr(w, err)
 			return
 		}
 		// 新建账号时邮箱也要查重：users.email 有非空唯一索引，
@@ -501,6 +536,12 @@ func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.AdminPassword) == "" {
 		writeErr(w, fail(400, "请填写管理员初始密码"))
+		return
+	}
+	// 口令强度：创建路径此前完全绕过校验。租户管理员是能登录后台、能充值退款
+	// 的高权限账号，弱口令在这里的代价远高于普通充电用户。
+	if err := validatePasswordStrength(req.AdminPassword); err != nil {
+		writeErr(w, err)
 		return
 	}
 

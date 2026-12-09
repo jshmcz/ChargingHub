@@ -284,6 +284,27 @@ CREATE TABLE IF NOT EXISTS platform_configs (
   value TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
+-- login_attempts 记录登录失败次数与锁定状态。
+--
+-- 两个维度各一行：
+--   scope='user' scope_key=归一化后的登录名（手机号或邮箱）
+--   scope='ip'   scope_key=来源 IP
+--
+-- 为什么用「登录名」而不是 userID 做计数键：
+-- 若用 userID，攻击者探测不存在的账号时永远计不到失败次数，
+-- 「账号存在」与「账号不存在」的响应就有了可区分的差异 —— 这本身就是一条枚举信道。
+-- 用登录名做键后，两种情况走完全相同的代码路径与耗时，无法区分。
+CREATE TABLE IF NOT EXISTS login_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  first_fail_at TEXT NOT NULL DEFAULT '',
+  last_fail_at TEXT NOT NULL DEFAULT '',
+  locked_until TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(scope, scope_key);
 `
 
 func OpenDB(cfg config.Config) (*sql.DB, error) {
@@ -663,15 +684,30 @@ func seedSuperAdmin(db *sql.DB) error {
 	pwd := strings.TrimSpace(os.Getenv("ADMIN_INITIAL_PASSWORD"))
 	generated := false
 	if pwd == "" {
-		buf := make([]byte, 12)
-		if _, err := rand.Read(buf); err != nil {
-			return err
+		// 随机口令必须满足强度规则。24 位十六进制里有极小概率全是数字
+		// （约 1/15 万），会被强度校验拒绝并导致启动失败 ——
+		// 因此这里循环生成直到合规，而不是接受一个可能被拒的口令。
+		for attempt := 0; attempt < 8; attempt++ {
+			buf := make([]byte, 12)
+			if _, err := rand.Read(buf); err != nil {
+				return err
+			}
+			candidate := hex.EncodeToString(buf)
+			if passwordStrengthError(candidate) == "" {
+				pwd = candidate
+				break
+			}
 		}
-		pwd = hex.EncodeToString(buf)
+		if pwd == "" {
+			return fmt.Errorf("生成随机初始口令失败：随机结果未通过强度校验，请重试")
+		}
 		generated = true
 	}
-	if len(pwd) < minPasswordLength {
-		return fmt.Errorf("ADMIN_INITIAL_PASSWORD 长度至少 %d 位", minPasswordLength)
+	// 口令强度校验：此前这里只查长度（>= 6），弱口令可以原样成为超管口令。
+	// 超管是权限最高、影响面最大的账号，必须与其它创建路径同标准。
+	// 自动生成的随机口令是 24 位十六进制，含大小写字母与数字，天然满足要求。
+	if msg := passwordStrengthError(pwd); msg != "" {
+		return fmt.Errorf("ADMIN_INITIAL_PASSWORD 不合规：%s（留空该环境变量可自动生成随机口令）", msg)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	if err != nil {
