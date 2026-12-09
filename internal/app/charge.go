@@ -364,7 +364,8 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	userID, _ := strconv.ParseInt(r.URL.Query().Get("userId"), 10, 64)
 	keyword := r.URL.Query().Get("keyword")
 	query := `SELECT o.id,o.status,o.start_at,o.end_at,o.settle_at,o.energy_wh,o.amount_cents,o.energy_fee_cents,o.service_fee_cents,o.tariff_detail,
-		COALESCE(o.trade_no,''),st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,''),o.gun_id,o.station_id
+		COALESCE(o.trade_no,''),st.name,u.phone,u.name,u.id,COALESCE(g.gun_code,''),o.gun_id,o.station_id,
+		COALESCE(o.realtime_paid_cents,0),COALESCE(o.live_amount_cents,0)
 		FROM orders o JOIN stations st ON st.id=o.station_id JOIN tenant_users tu ON tu.id=o.tenant_user_id JOIN users u ON u.id=tu.user_id
 		LEFT JOIN guns g ON g.id=o.gun_id WHERE 1=1`
 	args := []any{}
@@ -418,10 +419,10 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, userID, gunID, stationID int64
 		var status, startAt, endAt, settleAt, stationName, phone, name, gunCode, tradeNo string
-		var energyWh, amount, energyFee, serviceFee int64
+		var energyWh, amount, energyFee, serviceFee, realtimePaid, liveAmount int64
 		var tariffDetail string
 		if err = rows.Scan(&id, &status, &startAt, &endAt, &settleAt, &energyWh, &amount, &energyFee, &serviceFee, &tariffDetail,
-			&tradeNo, &stationName, &phone, &name, &userID, &gunCode, &gunID, &stationID); err != nil {
+			&tradeNo, &stationName, &phone, &name, &userID, &gunCode, &gunID, &stationID, &realtimePaid, &liveAmount); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -446,6 +447,12 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			"startTime": startAt, "endTime": endAt, "settleAt": settleAt, "energyWh": energyWh,
 			"meteredEnergyWh": meteredWh, "billedEnergyWh": billedWh, "lossPercent": lossPct,
 			"amountCents": amount, "energyFeeCents": energyFee, "serviceFeeCents": serviceFee, "tariffDetail": detail,
+			// 实时扣减相关：
+			//   liveAmountCents     —— 充电中按当前电量算出的实时预估账单；
+			//                         订单结算后等于最终账单金额。
+			//   realtimePaidCents  —— 本单累计已从钱包扣走的金额。
+			// 用户端「充电中已花费多少」读 liveAmountCents。
+			"liveAmountCents": liveAmount, "realtimePaidCents": realtimePaid,
 			"tradeNo": tradeNo, "stationName": stationName, "phone": phone, "name": name, "userId": userID,
 			// gunId / stationId 是 H5「停止充电」按钮的匹配依据：
 			// ChargeView.vue 用 charging.find(item => item.gunId === selectedGunId)
@@ -453,6 +460,52 @@ func (a *App) listOrders(w http.ResponseWriter, r *http.Request) {
 			"gunId": gunID, "stationId": stationID, "gunCode": gunCode})
 	}
 	writePaged(w, total, limit, offset, out)
+}
+
+// myChargingOrders 返回当前用户正在充电的订单（含实时金额与钱包余额）。
+//
+// 为什么单独开一个接口：H5 充电页要每几秒轮询一次「已经花了多少钱」，
+// 而 /my/orders 是全量订单列表（含全部历史订单），轮询它既费流量也费数据库。
+// 这里只取 charging 状态的订单，一次查询搞定，顺带把钱包余额带回去
+// （用户在充电页最关心的就是「我兜里还剩多少钱」）。
+func (a *App) myChargingOrders(w http.ResponseWriter, r *http.Request) {
+	s := current(r)
+	rows, err := a.DB.Query(`SELECT o.id,o.gun_id,o.station_id,o.status,o.start_at,o.energy_wh,o.amount_cents,
+		COALESCE(o.realtime_paid_cents,0),COALESCE(o.live_amount_cents,0),st.name,COALESCE(g.gun_code,'')
+		FROM orders o JOIN stations st ON st.id=o.station_id LEFT JOIN guns g ON g.id=o.gun_id
+		WHERE o.tenant_id=? AND o.tenant_user_id=? AND o.status='charging'
+		ORDER BY o.id DESC LIMIT 20`, s.TenantID, s.TenantUserID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, gunID, stationID, energyWh, amount, paid, live int64
+		var status, startAt, stationName, gunCode string
+		if err = rows.Scan(&id, &gunID, &stationID, &status, &startAt, &energyWh, &amount,
+			&paid, &live, &stationName, &gunCode); err != nil {
+			writeErr(w, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"id": id, "gunId": gunID, "stationId": stationID, "gunCode": gunCode, "stationName": stationName,
+			"status": status, "startAt": startAt, "startTime": startAt, "energyWh": energyWh,
+			"amountCents": amount, "liveAmountCents": live, "realtimePaidCents": paid,
+		})
+	}
+	// 显式关闭结果集再查钱包：连接池只有 1 个连接，
+	// 结果集没关干净时再发查询会互相等待（死锁）。
+	rows.Close()
+	// 余额放在最后查：连接池只有 1 个连接，不能在 rows.Next() 循环里嵌套查询。
+	balance, frozen := int64(0), int64(0)
+	if wb, werr := a.walletBalanceOf(s.TenantID, s.TenantUserID); werr == nil {
+		balance, frozen = wb.Balance, wb.Frozen
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"orders": out, "balanceCents": balance, "frozenCents": frozen, "availableCents": balance - frozen,
+	})
 }
 
 func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
@@ -500,19 +553,24 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 //     一旦被伪造大电量利用，用户余额变负后连正常退款都会被拒，资金被套牢。
 //  2. 余额变更与流水写入必须在同一事务内，否则中途崩溃会出现「账实不符」。
 //  3. 幂等：同一订单只能产生一笔消费流水（biz_no 唯一）。
+//  4. 实时扣减对账：充电过程中钱包已按电量实时扣过钱（orders.realtime_paid_cents），
+//     这里只结算「最终账单 - 已扣额」的差额，避免二次扣款。
+//     差额可以为负（封顶价/免单规则让最终账单低于已扣额），
+//     此时把多收的钱退回给用户，流水金额为正、余额相应增加。
 func (a *App) settleOrder(orderID int64) error {
 	var tenantID, tuID, stationID, energyWh, gunID int64
 	var snapshotRaw string
 	var stationOverdraft int64
 	var startAt, endAt string
+	var paidRealtime int64
 	// 费率取订单的快照（建单瞬间冻结），而不是场站当前值：
 	// 充电期间改价会追溯影响进行中的订单。
 	//
 	// 老订单没有快照（空串），回退到场站当前费率，保持向后兼容。
 	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
-		o.tariff_snapshot,COALESCE(s.max_overdraft_cents,0),o.start_at,o.end_at
+		o.tariff_snapshot,COALESCE(s.max_overdraft_cents,0),o.start_at,o.end_at,o.realtime_paid_cents
 		FROM orders o LEFT JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &snapshotRaw, &stationOverdraft, &startAt, &endAt)
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &snapshotRaw, &stationOverdraft, &startAt, &endAt, &paidRealtime)
 	if err != nil {
 		return err
 	}
@@ -544,6 +602,16 @@ func (a *App) settleOrder(orderID int64) error {
 	amount := bd.EnergyFeeCents + bd.ServiceFeeCents
 	detail := detailJSON(bd)
 
+	// 实时扣减对账。
+	//
+	// 充电过程中钱包已按电量实时扣过钱（paidRealtime），
+	// 这里只结算「最终账单 - 已扣额」的差额，绝不二次扣款。
+	//
+	// 差额为负说明**多收了**：封顶价把电费压到上限、或免单时长让最终账单
+	// 低于已扣额时就会发生。此时把多收的钱退回给用户，
+	// 流水金额为正、余额相应增加 —— 账实一致不变量（余额 = Σ流水）依然成立。
+	delta := amount - paidRealtime
+
 	wb, err := a.walletBalanceOf(tenantID, tuID)
 	if err != nil {
 		return err
@@ -552,22 +620,22 @@ func (a *App) settleOrder(orderID int64) error {
 	balance := wb.Balance
 	// 透支上限优先级：钱包自定义额度 > 场站配置 > 全局默认。
 	limit := wb.overdraftLimit(stationOverdraft)
-	after := balance - amount
+	after := balance - delta
 	if after < -limit {
 		// 透支超限：不写负余额，订单保持待结算等人工处理或余额充值后重试。
 		//
 		// 这里记录下次可重试时间：调度器每 10 秒跑一轮，若不设退避，
 		// 这笔订单会每 10 秒刷一次错误日志，淹没真正的告警。
 		a.markSettleRetry(orderID)
-		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d)",
-			orderID, -after, limit, balance, amount)
+		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d delta=%d)",
+			orderID, -after, limit, balance, amount, delta)
 		// 透支超限意味着这笔钱收不回来、用户的钱被套住，
 		// 运营必须能感知并介入（充值、放宽透支额度或人工核销）。
 		a.raiseAlert(tenantID, alertLevelError, "settle_overdraft", "订单结算透支超限",
 			"订单 "+strconv.FormatInt(orderID, 10)+" 结算金额 "+moneyText(amount)+
 				" 超过钱包透支上限 "+moneyText(limit)+"，当前余额 "+moneyText(balance)+
 				"，订单已转为待结算并进入重试队列，请及时处理。", "")
-		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, amount)
+		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, delta)
 	}
 	// 结算幂等单号。服务端生成，客户端无法占用这个命名空间
 	// （充值/退款的客户端单号会被加上「类型:租户ID:」前缀，见 normalizeBizNo）。
@@ -599,8 +667,10 @@ func (a *App) settleOrder(orderID int64) error {
 		if err = a.settlePreAuthInTx(tx, orderID, wid); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
-			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
+		if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=?,
+			realtime_paid_cents=?,live_amount_cents=? WHERE id=?`,
+			amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(),
+			amount, amount, orderID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -613,22 +683,36 @@ func (a *App) settleOrder(orderID int64) error {
 	if err = a.settlePreAuthInTx(tx, orderID, wid); err != nil {
 		return err
 	}
+	// 结算流水只写**差额**：金额为负表示补扣，为正表示退回多收的钱。
+	// 这样「实时流水之和 + 结算流水 = 最终账单」恒成立，
+	// 账实一致不变量（钱包余额 = Σ流水金额）不受影响。
+	settleRemark := "充电结算(电费" + moneyText(bd.EnergyFeeCents) + " 服务费" + moneyText(bd.ServiceFeeCents) + ")"
+	if paidRealtime > 0 {
+		if delta < 0 {
+			settleRemark += "，实时已扣 " + moneyText(paidRealtime) + "，按封顶/免单规则退回 " + moneyText(-delta)
+		} else {
+			settleRemark += "，实时已扣 " + moneyText(paidRealtime) + "，本次补扣 " + moneyText(delta)
+		}
+	}
 	if _, err = tx.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,method,voucher_no,remark,operator_id,biz_no,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -amount, after, "system", "", "充电结算(电费"+moneyText(bd.EnergyFeeCents)+" 服务费"+moneyText(bd.ServiceFeeCents)+")", 0, bizNo, now()); err != nil {
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -delta, after, "system", "", settleRemark, 0, bizNo, now()); err != nil {
 		return err
 	}
 	// 余额用原子扣减并带透支守卫：避免并发下的读-改-写丢更新，
 	// 也保证余额不会被扣穿到透支上限以下。
+	// delta 为负时这条语句等价于「加钱」，守卫自动满足。
 	res, err := tx.Exec(`UPDATE wallets SET balance_cents=balance_cents-?,updated_at=?
-		WHERE id=? AND balance_cents-?>=?`, amount, now(), wid, amount, -limit)
+		WHERE id=? AND balance_cents-?>=?`, delta, now(), wid, delta, -limit)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("结算失败：钱包余额已被并发修改，请重试")
 	}
-	if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=? WHERE id=?`,
-		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(), orderID); err != nil {
+	if _, err = tx.Exec(`UPDATE orders SET status='settled',amount_cents=?,energy_fee_cents=?,service_fee_cents=?,tariff_detail=?,settle_at=?,
+		realtime_paid_cents=?,live_amount_cents=? WHERE id=?`,
+		amount, bd.EnergyFeeCents, bd.ServiceFeeCents, detail, now(),
+		amount, amount, orderID); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -644,8 +728,8 @@ func (a *App) settleOrder(orderID int64) error {
 		"订单 "+strconv.FormatInt(orderID, 10)+" 已结算，"+usage+
 			"，电费 "+moneyText(bd.EnergyFeeCents)+"、服务费 "+moneyText(bd.ServiceFeeCents)+
 			"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
-	a.logf("settle order=%d tenant=%d user=%d energyWh=%d amount=%d balance=%d->%d",
-		orderID, tenantID, tuID, energyWh, amount, balance, after)
+	a.logf("settle order=%d tenant=%d user=%d energyWh=%d amount=%d paidRealtime=%d delta=%d balance=%d->%d",
+		orderID, tenantID, tuID, energyWh, amount, paidRealtime, delta, balance, after)
 	return nil
 }
 
@@ -784,6 +868,14 @@ func (a *App) schedulerTick() {
 
 	// 掉线看门狗：把「卡在 charging」的订单收口。
 	a.reapStaleChargingOrders()
+
+	// 充电实时扣费：钱包余额随电量实时下降（用户端也能实时看到已花费金额）。
+	//
+	// 顺序很关键：必须排在断电/预警阈值检查**之前**。
+	// 阈值判定看的是「可用余额」，先扣费再判阈值，余额真的掉到阈值以下时
+	// 才能在同一轮里立刻断电 —— 否则阈值判定用的是还没扣这笔钱的旧余额，
+	// 断电会晚一轮（10 秒），多单并发时更明显。
+	a.realtimeChargePass()
 
 	rows, err = a.DB.Query(`SELECT o.id,o.tenant_id,o.gun_id,o.tenant_user_id,s.stop_threshold_cents,s.warn_threshold_cents
 		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.status='charging'`)

@@ -251,6 +251,30 @@ code, r = api("GET", "/api/orders", TT)
 o = [x for x in r["data"] if x["id"] == ORDER][0]
 check("0x13 遥测写入电量 6000 Wh", o["energyWh"] == 6000, f"energyWh={o['energyWh']}")
 
+# ---------- 4b. 实时扣减：钱包随电量实时下降，用户端能看到「已花了多少」 ----------
+#
+# 实时扣减由调度器每 10 秒跑一轮触发，所以这里等一轮再验证。
+# 这一步必须在 0x3B 之前：0x3B 到达后订单转 pending_settle，
+# 实时扣费就不再处理它了（那一段由结算一次性算清）。
+time.sleep(11)
+code, r = api("GET", "/api/my/charging", UT)
+chg = r["data"]
+live_orders = chg.get("orders") or []
+check("充电中订单实时金额 > 0",
+      len(live_orders) == 1 and live_orders[0]["liveAmountCents"] > 0,
+      str(live_orders)[:200])
+code, r = api("GET", "/api/my/wallet", UT)
+wal_rt = r["data"]
+check("充电中余额已实时扣减", wal_rt["balanceCents"] < bal_before,
+      f"balance={wal_rt['balanceCents']} (启机前 {bal_before})")
+check("实时扣减后可用余额 = 余额 - 冻结",
+      wal_rt["availableCents"] == wal_rt["balanceCents"] - wal_rt["frozenCents"],
+      f"available={wal_rt['availableCents']}")
+if live_orders:
+    live_amt = live_orders[0]["liveAmountCents"]
+    # 6000Wh × (100 + 50) 分/度 = 900 分
+    check("实时金额与电量口径一致（6000Wh → 900 分）", live_amt == 900, f"live={live_amt}")
+
 # ---------- 5. 交易 0x3B ----------
 tx = bytearray(160)
 tx[0:16] = flow_bcd

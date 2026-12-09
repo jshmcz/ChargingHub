@@ -341,6 +341,24 @@ export interface Order {
   settledAt?: string
   /** 桩端交易流水号（32 位），与桩屏显示一致 */
   tradeNo?: string
+  /**
+   * 实时金额（分）：充电中按当前电量算出的实时预估账单，
+   * 订单结算后等于最终账单金额。充电页展示「已花费多少」读这个字段。
+   */
+  liveAmountCents?: number
+  /** 本单累计已从钱包扣走的金额（分），实时扣减的入账进度 */
+  realtimePaidCents?: number
+}
+
+/** GET /my/charging 的响应：充电中的订单 + 钱包余额 */
+export interface ChargingStatus {
+  orders: Order[]
+  /** 账面余额（分） */
+  balanceCents: number
+  /** 预扣冻结（分） */
+  frozenCents: number
+  /** 可用余额（分）= 账面余额 - 冻结 */
+  availableCents: number
 }
 
 export interface Notification {

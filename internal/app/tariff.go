@@ -231,8 +231,11 @@ func loadPeriods(q querier, stationID int64) ([]TariffPeriod, error) {
 }
 
 // loadSnapshots 读取订单的电量快照，按时间排序。
-func loadSnapshots(db *sql.DB, orderID int64) ([]Snapshot, error) {
-	rows, err := db.Query(`SELECT at,cumulative_wh FROM energy_snapshots WHERE order_id=? ORDER BY id`, orderID)
+//
+// 接收 querier 而不是 *sql.DB：实时扣费要在**事务内**算账，
+// 而 DB 连接池只有 1 个连接 —— 事务持有连接时再走 db.Query 会直接死锁。
+func loadSnapshots(q querier, orderID int64) ([]Snapshot, error) {
+	rows, err := q.Query(`SELECT at,cumulative_wh FROM energy_snapshots WHERE order_id=? ORDER BY id`, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -273,6 +276,9 @@ func billedWh(meteredWh int64, lossPercent float64) int64 {
 //
 // energyWh 为设备表计总电量（0x3B 权威终值）。
 //
+// 接收 querier 而不是 *sql.DB：实时扣费要在**事务内**算账，
+// 而 DB 连接池只有 1 个连接 —— 事务持有连接时再走 db.Query 会直接死锁。
+//
 // 取整口径（关键）：
 //
 //	早期实现是「每段各自整除」—— 每段都做一次 Wh*price/1000 的整数除法，
@@ -280,7 +286,7 @@ func billedWh(meteredWh int64, lossPercent float64) int64 {
 //	（总量×单价/1000 只整除一次）口径不一致。
 //	现在改为：各段累加「分子」（Wh×分/度），最后统一除以 1000；
 //	每段的展示金额用累计分子做差得到，因此各段之和恰好等于总额，一分不丢。
-func calcCharge(db *sql.DB, orderID, energyWh int64, snap TariffSnapshot) (ChargeBreakdown, error) {
+func calcCharge(q querier, orderID, energyWh int64, snap TariffSnapshot) (ChargeBreakdown, error) {
 	mode := snap.Mode
 	defPrice := snap.PriceCentsPerKWh
 	defService := snap.ServiceCentsPerKWh
@@ -299,7 +305,7 @@ func calcCharge(db *sql.DB, orderID, energyWh int64, snap TariffSnapshot) (Charg
 	}
 
 	periods := snap.Periods
-	snaps, err := loadSnapshots(db, orderID)
+	snaps, err := loadSnapshots(q, orderID)
 	if err != nil {
 		return bd, err
 	}

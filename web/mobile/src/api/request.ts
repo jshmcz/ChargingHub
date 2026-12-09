@@ -22,6 +22,16 @@ export class ApiError extends Error {
 
 export type QueryValue = string | number | boolean | null | undefined
 
+/** 请求选项：在 fetch 的 RequestInit 基础上增加静默模式 */
+export interface RequestOptions extends RequestInit {
+  /**
+   * 静默模式：不弹错误提示。
+   * 用于轮询这类高频后台请求 —— 网络抖动一次就弹一次 toast，
+   * 用户体验非常糟糕（每 5 秒弹一次「网络连接失败」）。
+   */
+  silent?: boolean
+}
+
 function buildUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path
   return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
@@ -53,11 +63,14 @@ function handleUnauthorized(): void {
 /** 原生 fetch 封装：自动携带 Bearer token、统一解包、错误提示、401 跳登录 */
 export async function request<T = unknown>(
   path: string,
-  options: RequestInit = {},
+  options: RequestOptions = {},
 ): Promise<T> {
   const auth = useAuthStore()
-  const headers = new Headers(options.headers)
-  if (options.body !== undefined && !headers.has('Content-Type')) {
+  // silent 不是 fetch 的合法选项，必须从 init 里摘掉，
+  // 否则会被当成未知字段塞进 RequestInit。
+  const { silent, ...init } = options
+  const headers = new Headers(init.headers)
+  if (init.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
   if (auth.token) {
@@ -66,9 +79,9 @@ export async function request<T = unknown>(
 
   let response: Response
   try {
-    response = await fetch(buildUrl(path), { ...options, headers })
+    response = await fetch(buildUrl(path), { ...init, headers })
   } catch {
-    showToast('网络连接失败，请稍后重试')
+    if (!silent) showToast('网络连接失败，请稍后重试')
     throw new ApiError(-1, '网络连接失败，请稍后重试')
   }
 
@@ -80,7 +93,7 @@ export async function request<T = unknown>(
     const isLogin = path.includes('/login')
     if (!isLogin) {
       handleUnauthorized()
-      showToast('登录已过期，请重新登录')
+      if (!silent) showToast('登录已过期，请重新登录')
       throw new ApiError(401, '登录已过期，请重新登录')
     }
     let message = '账号或密码错误'
@@ -90,7 +103,7 @@ export async function request<T = unknown>(
     } catch {
       /* 响应体异常时用兜底文案 */
     }
-    showToast(message)
+    if (!silent) showToast(message)
     throw new ApiError(401, message)
   }
 
@@ -98,7 +111,7 @@ export async function request<T = unknown>(
   try {
     envelope = (await response.json()) as ApiEnvelope<T>
   } catch {
-    showToast('服务返回数据异常')
+    if (!silent) showToast('服务返回数据异常')
     throw new ApiError(-2, '服务返回数据异常')
   }
 
@@ -106,15 +119,19 @@ export async function request<T = unknown>(
     handleUnauthorized()
   }
   if (envelope.code !== 0) {
-    showToast(envelope.message || '请求失败')
+    if (!silent) showToast(envelope.message || '请求失败')
     throw new ApiError(envelope.code, envelope.message || '请求失败')
   }
 
   return envelope.data
 }
 
-export function get<T = unknown>(path: string, params?: Record<string, QueryValue>): Promise<T> {
-  return request<T>(withQuery(path, params), { method: 'GET' })
+export function get<T = unknown>(
+  path: string,
+  params?: Record<string, QueryValue>,
+  options?: RequestOptions,
+): Promise<T> {
+  return request<T>(withQuery(path, params), { ...options, method: 'GET' })
 }
 
 export function post<T = unknown>(path: string, body?: unknown): Promise<T> {

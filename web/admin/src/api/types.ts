@@ -233,6 +233,13 @@ export interface Order {
   lossPercent?: number
   energyFeeCents?: number
   serviceFeeCents?: number
+  /**
+   * 实时金额（分）：充电中按当前电量算出的实时预估账单，
+   * 结算后等于最终账单金额。运营看板上用它显示「正在充的单已收多少」。
+   */
+  liveAmountCents?: number
+  /** 本单累计已从钱包扣走的金额（分） */
+  realtimePaidCents?: number
   tariffDetail?: {
     mode?: string
     meteredEnergyWh?: number

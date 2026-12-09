@@ -267,6 +267,15 @@ CREATE TABLE IF NOT EXISTS orders (
   -- gun_fault_code：本单充电期间桩端上报过的硬件故障码。
   gun_fault_code TEXT NOT NULL DEFAULT '',
   last_report_at TEXT NOT NULL DEFAULT '',
+  -- realtime_paid_cents：本单已经通过「实时扣减」从钱包扣走的金额（分）。
+  -- 充电过程中钱包余额随电量实时下降，这里记录累计已扣额；
+  -- 结算时只补扣「最终账单 - 已扣额」的差额，避免二次扣款。
+  realtime_paid_cents INTEGER NOT NULL DEFAULT 0,
+  -- live_amount_cents：充电过程中按当前电量算出的实时预估账单（分）。
+  -- 用户端「充电中已花费多少」读这个字段；结算后与 amount_cents 相等。
+  live_amount_cents INTEGER NOT NULL DEFAULT 0,
+  -- realtime_seq：实时扣费流水序号，用来生成幂等单号 RT:<订单号>:<序号>。
+  realtime_seq INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, end_at);
@@ -454,7 +463,7 @@ CREATE INDEX IF NOT EXISTS idx_vcode_phone ON verification_codes(phone, purpose)
 // 每个迁移带一个版本号，迁移框架按版本号升序执行、只执行比当前版本新的。
 // user_version 是 SQLite 内置的整数头，存的是「文件格式版本」，
 // 但它就是干这个用的 —— 社区普遍这么用，且不额外占空间。
-const schemaVersion = 5
+const schemaVersion = 6
 
 func OpenDB(cfg config.Config) (*sql.DB, error) {
 	if dir := filepath.Dir(cfg.DBPath); dir != "." && dir != "" {
@@ -525,6 +534,7 @@ var migrations = []migration{
 	{version: 3, name: "indexes", apply: migrateIndexes},
 	{version: 4, name: "timestamps_to_utc", apply: migrateTimestampsToUTC},
 	{version: 5, name: "foreign_keys", apply: migrateForeignKeys},
+	{version: 6, name: "realtime_charge", apply: migrateRealtimeCharge},
 }
 
 // dbVersion 读取当前结构版本号。
@@ -801,6 +811,10 @@ func migrateColumns(db *sql.DB) error {
 		// 人工标记的运维状态（正常/故障/检修中）+ 额定功率
 		{"piles", "maintenance_status", "TEXT NOT NULL DEFAULT 'normal'"},
 		{"piles", "rated_power_kw", "REAL NOT NULL DEFAULT 0"},
+		// 实时扣减：充电过程中钱包实时扣款，用户端实时看到已花费金额。
+		{"orders", "realtime_paid_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "live_amount_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"orders", "realtime_seq", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range adds {
 		exists, err := columnExists(db, a.table, a.col)
@@ -837,6 +851,34 @@ func migrateColumns(db *sql.DB) error {
 	// 网关也不做 secret 比对，这个字段从来没有任何协议含义。直接删列。
 	if err := migrateDropPileSecret(db); err != nil {
 		return err
+	}
+	return nil
+}
+
+// migrateRealtimeCharge 补齐「实时扣减」所需的三个列。
+//
+// 为什么单独一个版本：这三个列是充电实时扣费与用户端实时金额展示的地基，
+// 缺任何一列都会让实时扣费路径直接报错（而不是退化成旧行为），
+// 因此升级必须显式、可追溯，而不是靠 ensureSchema 顺手补上。
+//
+// 幂等：列已存在就跳过，重复执行无副作用。
+func migrateRealtimeCharge(db *sql.DB) error {
+	cols := []struct{ col, def string }{
+		{"realtime_paid_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"live_amount_cents", "INTEGER NOT NULL DEFAULT 0"},
+		{"realtime_seq", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range cols {
+		exists, err := columnExists(db, "orders", c.col)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err = db.Exec(fmt.Sprintf("ALTER TABLE orders ADD COLUMN %s %s", c.col, c.def)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

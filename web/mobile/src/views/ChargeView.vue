@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Button,
@@ -78,6 +78,68 @@ const chargingOrder = computed<Order | null>(() => {
     ? charging.find((item) => item.gunId === selectedGunId.value) || null
     : charging[0] || null
 })
+
+// 实时金额：充电中取「按当前电量算出的实时预估账单」，
+// 结算后该字段等于最终账单，与 amountCents 一致。
+const liveAmountCents = computed<number>(() => {
+  const order = chargingOrder.value
+  if (!order) return 0
+  return order.liveAmountCents ?? order.amountCents ?? 0
+})
+
+// 已充电量（度）。energyWh 由桩端 0x13 遥测实时刷新。
+const liveEnergyKwh = computed<number>(() => (chargingOrder.value?.energyWh ?? 0) / 1000)
+
+// 钱包可用余额（实时）。
+const liveAvailableCents = ref<number | null>(null)
+
+// ── 轮询 ──────────────────────────────────────────────────────
+//
+// 商业充电桩的用户端在充电过程中实时显示「已经花了多少钱」，
+// 这个数字来自服务端的实时扣减，必须轮询才能拿到。
+//
+// 节奏：有充电中的订单时 5 秒一次（用户盯着看，要跟得上桩端遥测），
+// 没有订单时 15 秒一次（只是守着页面，省电）。
+const POLL_FAST = 5000
+const POLL_SLOW = 15000
+let pollTimer: number | null = null
+let pollDelay = POLL_SLOW
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function schedulePolling(): void {
+  stopPolling()
+  pollTimer = window.setTimeout(async () => {
+    await pollCharging()
+    schedulePolling()
+  }, pollDelay)
+}
+
+async function pollCharging(): Promise<void> {
+  // 页面切到后台时停轮询：省电，也避免后台标签页堆积请求。
+  if (typeof document !== 'undefined' && document.hidden) {
+    pollDelay = POLL_SLOW
+    return
+  }
+  try {
+    const data = await orderApi.charging()
+    const list = data?.orders ?? []
+    // 只替换充电中的订单，历史订单保持原样。
+    const history = orders.value.filter((item) => item.status !== 'charging')
+    orders.value = [...list, ...history]
+    liveAvailableCents.value = data?.availableCents ?? null
+    pollDelay = list.length > 0 ? POLL_FAST : POLL_SLOW
+  } catch {
+    // 轮询失败不打扰用户（request.ts 已用静默模式），
+    // 下一轮继续；间隔放慢一点，避免弱网下持续打接口。
+    pollDelay = POLL_SLOW
+  }
+}
 
 watch(
   () => route.query.gunId,
@@ -214,7 +276,14 @@ async function stopCharge(): Promise<void> {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  schedulePolling()
+})
+
+// 离开页面必须停掉轮询：否则定时器会一直跑，
+// 用户切走页面后仍在后台请求，耗电又占服务端连接。
+onUnmounted(stopPolling)
 </script>
 
 <template>
@@ -279,11 +348,18 @@ onMounted(load)
           </template>
         </Cell>
         <Cell title="开始时间" :value="formatTime(chargingOrder.startTime || chargingOrder.createdAt)" />
-        <Cell title="当前金额" :value="`¥${formatCents(chargingOrder.amountCents)}`" />
+        <Cell title="已充电量" :value="`${liveEnergyKwh.toFixed(2)} 度`" />
+        <Cell title="当前金额">
+          <template #value>
+            <span class="live-amount">¥{{ formatCents(liveAmountCents) }}</span>
+          </template>
+        </Cell>
+        <Cell v-if="liveAvailableCents !== null" title="当前可用余额" :value="`¥${formatCents(liveAvailableCents)}`" />
       </CellGroup>
       <div v-else class="empty-tip">当前没有充电中的订单</div>
 
       <div class="card card--pad charge-tip">
+        <p class="muted">充电过程中金额按电量实时扣减，「当前金额」即为已花费金额（预估值，以最终结算为准）。</p>
         <p class="muted">启动需余额 ≥ 场站启动门槛；余额低于断电门槛时自动断电并生成待结算订单。</p>
         <p class="muted">低于预警门槛会发送提醒，可在「通知记录」查看。</p>
       </div>
@@ -347,6 +423,12 @@ onMounted(load)
 .charge-tip p {
   margin: 4px 0;
   line-height: 1.5;
+}
+
+.live-amount {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--van-primary-color, #1989fa);
 }
 
 .popup-title {

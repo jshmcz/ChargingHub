@@ -63,7 +63,10 @@
           <template #default="{ row }">{{ row.status === 'settled' ? formatCents(row.serviceFeeCents) : '-' }}</template>
         </el-table-column>
         <el-table-column label="合计金额" min-width="120">
-          <template #default="{ row }">{{ formatCents(row.amountCents) }}</template>
+          <template #default="{ row }">
+            <div>{{ formatCents(row.status === 'charging' ? (row.liveAmountCents ?? row.amountCents) : row.amountCents) }}</div>
+            <div v-if="row.status === 'charging'" class="text-muted text-small">实时预估</div>
+          </template>
         </el-table-column>
         <el-table-column label="状态" width="130">
           <template #default="{ row }">
@@ -105,7 +108,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ordersApi } from '@/api/orders'
 import { reportsApi } from '@/api/reports'
@@ -152,7 +155,37 @@ async function doExport() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  startAutoRefresh()
+})
+
+// 有充电中的订单时自动刷新，让运营看到实时金额与实时电量。
+//
+// 只在「确实存在充电中的订单」时才发请求：空闲时轮询纯属浪费。
+// 失败静默处理 —— 自动刷新不该弹错误框打扰正在干别的运营。
+let refreshTimer: number | null = null
+function stopAutoRefresh(): void {
+  if (refreshTimer !== null) {
+    window.clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+}
+function startAutoRefresh(): void {
+  stopAutoRefresh()
+  refreshTimer = window.setInterval(async () => {
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (!list.value.some((item) => item.status === 'charging')) return
+    try {
+      list.value = auth.isEndUser
+        ? await ordersApi.my()
+        : await ordersApi.list(keywordFilter.value || undefined)
+    } catch {
+      /* 静默 */
+    }
+  }, 10000)
+}
+onUnmounted(stopAutoRefresh)
 
 function statusText(status: string): string {
   const map: Record<string, string> = {

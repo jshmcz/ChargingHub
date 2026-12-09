@@ -181,6 +181,11 @@
 - `GET /api/stations/{id}/tariffs` → 场站资费（含损耗率；分时模式返回各时段单价及当前时段价格）
 - `GET /api/my/wallet`（当前租户，返回 `balanceCents`/`frozenCents`/`availableCents`），`GET /api/my/wallets`（本人在所有租户的钱包余额，含 `tenantName`、`name`、`phone`、`frozenCents`、`availableCents`），`GET /api/my/ledgers`（当前租户，含 `name`/`phone` 与经办人 `operatorName`/`operatorPhone`）
 - `GET /api/my/orders`，`GET /api/my/reservations`（与 `/api/orders`、`/api/reservations` 等价，自动按当前用户过滤；订单含电费/服务费/结算明细）
+- `GET /api/my/charging` → **充电中订单的实时状态**，供 H5 充电页轮询：
+  `{orders:[{id,gunId,stationId,gunCode,stationName,status,startAt,energyWh,amountCents,liveAmountCents,realtimePaidCents}], balanceCents, frozenCents, availableCents}`
+  - `liveAmountCents`：按当前电量算出的**实时预估账单**（结算后等于最终账单金额），即用户端「已经花了多少钱」；
+  - `realtimePaidCents`：本单累计已从钱包扣走的金额；
+  - `energyWh`：桩端最近一次 0x13 遥测上报的表计电量。
 - `GET /api/gun/by-token?token=` → 扫码后按枪令牌定位枪，返回枪编号/场站/状态/钱包余额（自动锁定本租户）。`balanceCents` 是**可用余额**，`totalBalanceCents` 是账面余额，`frozenCents` 是预扣冻结额
 - `POST /api/reservations` body `{stationId,gunId}`（同管理员接口，自动绑定当前用户）→ `{id,startAt,status}`
 - `POST /api/reservations/{id}/cancel`

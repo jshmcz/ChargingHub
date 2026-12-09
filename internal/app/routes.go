@@ -68,6 +68,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/my/wallets", a.requireAuth(a.myWallets))
 	mux.HandleFunc("GET /api/my/ledgers", a.requireAuth(a.myLedgers))
 	mux.HandleFunc("GET /api/my/orders", a.requireAuth(a.listOrders))
+	mux.HandleFunc("GET /api/my/charging", a.requireAuth(a.myChargingOrders))
 	mux.HandleFunc("GET /api/my/reservations", a.requireAuth(a.listReservations))
 
 	mux.HandleFunc("GET /api/reservations", a.requireAuth(a.listReservations))

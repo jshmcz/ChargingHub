@@ -198,8 +198,16 @@ func (a *App) settlePreAuthInTx(tx *sql.Tx, orderID, walletID int64) error {
 //
 // 预扣额已在 wallets.frozen_cents 中冻结，退款路径会先检查 frozen>0，
 // 因此这里只统计「冻结之外还要追加的金额」。
+//
+// 实时扣减对账（重要）：
+//
+//	充电过程中钱包已按电量实时扣过钱（orders.realtime_paid_cents），
+//	那部分钱**已经不在余额里**，不能再算作「还要扣」——
+//	否则用户余额明明还够却被判定为不足以覆盖待结算金额，平白退不了款。
+//	因此预估金额统一减去该订单已实时扣减的额度。
 func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error) {
 	rows, err := tx.Query(`SELECT o.id,o.energy_wh,o.energy_final,o.pre_auth_cents,o.pre_auth_released,
+		COALESCE(o.realtime_paid_cents,0),
 		COALESCE(s.price_cents_per_kwh,0),COALESCE(s.service_fee_cents_per_kwh,0),COALESCE(s.loss_percent,0)
 		FROM orders o LEFT JOIN stations s ON s.id=o.station_id
 		WHERE o.tenant_id=? AND o.tenant_user_id=? AND o.status IN ('charging','pending_settle')`, tenantID, tuID)
@@ -209,10 +217,10 @@ func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error
 	defer rows.Close()
 	var total int64
 	for rows.Next() {
-		var id, energyWh, preAuth, preAuthRel, price, svc int64
+		var id, energyWh, preAuth, preAuthRel, realtimePaid, price, svc int64
 		var energyFin int
 		var loss float64
-		if err = rows.Scan(&id, &energyWh, &energyFin, &preAuth, &preAuthRel, &price, &svc, &loss); err != nil {
+		if err = rows.Scan(&id, &energyWh, &energyFin, &preAuth, &preAuthRel, &realtimePaid, &price, &svc, &loss); err != nil {
 			return 0, err
 		}
 		// 预扣额已被冻结的部分不重复计入：frozen 检查已覆盖。
@@ -226,7 +234,10 @@ func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error
 			if loss > 0 {
 				billed = int64(float64(energyWh) * (1 + loss/100))
 			}
-			total += billed*price/1000 + billed*svc/1000
+			remaining := billed*price/1000 + billed*svc/1000 - realtimePaid
+			if remaining > 0 {
+				total += remaining
+			}
 		}
 	}
 	if err = rows.Err(); err != nil {
