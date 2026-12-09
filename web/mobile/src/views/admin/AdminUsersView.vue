@@ -19,6 +19,7 @@ import { walletApi, type WalletMutationPayload } from '@/api/wallets'
 import type { Role, Tenant, UserInfo } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { formatCents, roleTagType, roleText } from '@/utils/format'
+import { passwordStrengthError } from '@/utils/password'
 
 const auth = useAuthStore()
 
@@ -89,6 +90,12 @@ function resetCreateForm(): void {
 async function createUser(): Promise<void> {
   if (!createForm.phone.trim() || !createForm.password || !createForm.name.trim()) {
     showToast('请填写手机号、密码和姓名')
+    return
+  }
+  // 口令强度：与后端规则一致，避免提交后才被 400 拒绝。
+  const strengthMsg = passwordStrengthError(createForm.password)
+  if (strengthMsg) {
+    showToast(strengthMsg)
     return
   }
 
@@ -210,6 +217,12 @@ async function submitResetPassword(): Promise<void> {
   if (!user) return
   if (resetPwdForm.newPassword.length < 6) {
     showToast('口令长度至少 6 位')
+    return
+  }
+  // 口令强度：与后端规则一致（此前前端只查长度，后端规则更严）。
+  const strengthMsg = passwordStrengthError(resetPwdForm.newPassword)
+  if (strengthMsg) {
+    showToast(strengthMsg)
     return
   }
   if (resetPwdForm.newPassword !== resetPwdForm.confirmPassword) {

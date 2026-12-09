@@ -5,6 +5,7 @@ import { Button, Cell, CellGroup, Field, NavBar, Popup, Tag, showConfirmDialog, 
 import { authApi } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { roleText } from '@/utils/format'
+import { passwordStrengthError } from '@/utils/password'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -50,6 +51,12 @@ async function submitPassword(): Promise<void> {
   }
   if (pwdForm.newPassword.length < 6) {
     showToast('新密码长度至少 6 位')
+    return
+  }
+  // 口令强度：与后端规则一致，避免提交后才被 400 拒绝。
+  const strengthMsg = passwordStrengthError(pwdForm.newPassword)
+  if (strengthMsg) {
+    showToast(strengthMsg)
     return
   }
   if (pwdForm.newPassword !== pwdForm.confirmPassword) {

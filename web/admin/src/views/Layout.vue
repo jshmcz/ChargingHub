@@ -69,6 +69,7 @@ import { useAuthStore } from '@/stores/auth'
 import { appRoutes } from '@/router/routes'
 import { authApi } from '@/api/auth'
 import type { Role } from '@/api/types'
+import { passwordStrengthError } from '@/utils/password'
 
 const route = useRoute()
 const router = useRouter()
@@ -126,7 +127,14 @@ const pwdRules: FormRules = {
   oldPassword: [{ required: true, message: '请输入原密码', trigger: 'blur' }],
   newPassword: [
     { required: true, message: '请输入新密码', trigger: 'blur' },
-    { min: 6, message: '密码长度至少 6 位', trigger: 'blur' },
+    {
+      // 口令强度：与后端规则一致，避免提交后才被 400 拒绝。
+      validator: (_rule, value, callback) => {
+        const msg = passwordStrengthError(String(value ?? ''))
+        callback(msg ? new Error(msg) : undefined)
+      },
+      trigger: 'blur',
+    },
   ],
   confirmPassword: [
     { required: true, message: '请再次输入新密码', trigger: 'blur' },

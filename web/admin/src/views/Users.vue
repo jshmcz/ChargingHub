@@ -206,6 +206,7 @@ import type { CreateUserPayload } from '@/api/users'
 import type { WalletOpPayload } from '@/api/wallets'
 import type { Role, User } from '@/api/types'
 import { formatCents, roleTagType, roleText, yuanToCents } from '@/utils/format'
+import { passwordStrengthError } from '@/utils/password'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
@@ -258,7 +259,17 @@ const createRules: FormRules = {
   name: [{ required: true, message: '请输入姓名', trigger: 'blur' }],
   phone: [{ required: true, message: '请输入手机号', trigger: 'blur' }],
   email: [{ required: true, type: 'email', message: '请输入正确邮箱', trigger: 'blur' }],
-  password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
+  password: [
+    { required: true, message: '请输入密码', trigger: 'blur' },
+    {
+      // 口令强度：与后端规则一致，避免用户填完整个表单才被 400 拒绝。
+      validator: (_rule, value, callback) => {
+        const msg = passwordStrengthError(String(value ?? ''))
+        callback(msg ? new Error(msg) : undefined)
+      },
+      trigger: 'blur',
+    },
+  ],
   tenantId: [
     {
       validator: (_rule, value, callback) => {
@@ -413,7 +424,15 @@ const resetPwdForm = reactive({ newPassword: '', confirmPassword: '' })
 const resetPwdRules: FormRules = {
   newPassword: [
     { required: true, message: '请输入新口令', trigger: 'blur' },
-    { min: 6, message: '口令长度至少 6 位', trigger: 'blur' },
+    {
+      // 口令强度：与后端规则一致（此前前端只写「至少 6 位」，
+      // 后端早已收紧，规则不一致会让用户提交后才被拒）。
+      validator: (_rule, value, callback) => {
+        const msg = passwordStrengthError(String(value ?? ''))
+        callback(msg ? new Error(msg) : undefined)
+      },
+      trigger: 'blur',
+    },
   ],
   confirmPassword: [
     { required: true, message: '请再次输入新口令', trigger: 'blur' },

@@ -79,6 +79,7 @@ import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { tenantsApi } from '@/api/tenants'
 import type { Tenant } from '@/api/types'
 import { formatDate } from '@/utils/format'
+import { passwordStrengthError } from '@/utils/password'
 
 const loading = ref(false)
 const list = ref<Tenant[]>([])
@@ -122,7 +123,18 @@ const rules: FormRules = {
   name: [{ required: true, message: '请输入租户名称', trigger: 'blur' }],
   adminName: [{ required: true, message: '请输入管理员姓名', trigger: 'blur' }],
   adminPhone: [{ required: true, message: '请输入管理员登录手机号', trigger: 'blur' }],
-  adminPassword: [{ required: true, message: '请设置初始密码', trigger: 'blur' }],
+  adminPassword: [
+    { required: true, message: '请设置初始密码', trigger: 'blur' },
+    {
+      // 口令强度：与后端规则一致。租户管理员是高权限账号，
+      // 弱口令在这里的代价远高于普通充电用户。
+      validator: (_rule, value, callback) => {
+        const msg = passwordStrengthError(String(value ?? ''))
+        callback(msg ? new Error(msg) : undefined)
+      },
+      trigger: 'blur',
+    },
+  ],
 }
 
 function openCreate() {
