@@ -50,12 +50,24 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (response.status === 401) {
-    localStorage.removeItem(TOKEN_KEY)
-    // 登录接口自身的 401 表示账号密码错误，交由页面展示错误，不做跳转。
-    if (!path.includes('/login')) {
+    // 登录接口自身的 401 表示「账号或密码错误」（以及登录歧义），
+    // 要把后端给的具体原因透出来 —— 统一报「登录已过期」会让用户
+    // 明明密码输错却收到一句莫名其妙的提示。
+    // 非登录接口的 401 才是真正的会话过期。
+    const isLogin = path.includes('/login')
+    if (!isLogin) {
+      localStorage.removeItem(TOKEN_KEY)
       window.location.href = '/login'
+      throw new ApiError(401, '登录已过期，请重新登录')
     }
-    throw new ApiError(401, '登录已过期，请重新登录')
+    let message = '账号或密码错误'
+    try {
+      const body = (await response.json()) as ApiResponse<unknown>
+      if (body?.message) message = body.message
+    } catch {
+      /* 响应体异常时用兜底文案 */
+    }
+    throw new ApiError(401, message)
   }
 
   let payload: ApiResponse<T>

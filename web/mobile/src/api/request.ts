@@ -73,9 +73,25 @@ export async function request<T = unknown>(
   }
 
   if (response.status === 401) {
-    handleUnauthorized()
-    showToast('登录已过期，请重新登录')
-    throw new ApiError(401, '登录已过期，请重新登录')
+    // 登录接口自身的 401 表示「账号或密码错误」（以及登录歧义），
+    // 此时不能按「会话过期」处理 —— 否则会清掉本地登录态并把用户
+    // 弹回登录页，还显示一句与真实原因不符的提示。
+    // 非登录接口的 401 才是真正的会话过期。
+    const isLogin = path.includes('/login')
+    if (!isLogin) {
+      handleUnauthorized()
+      showToast('登录已过期，请重新登录')
+      throw new ApiError(401, '登录已过期，请重新登录')
+    }
+    let message = '账号或密码错误'
+    try {
+      const body = (await response.json()) as ApiEnvelope<T>
+      if (body?.message) message = body.message
+    } catch {
+      /* 响应体异常时用兜底文案 */
+    }
+    showToast(message)
+    throw new ApiError(401, message)
   }
 
   let envelope: ApiEnvelope<T>
