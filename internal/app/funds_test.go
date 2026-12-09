@@ -73,6 +73,10 @@ func newFundsTestDB(t *testing.T) *sql.DB {
 		`CREATE TABLE notifications(id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
 			gun_id INTEGER NOT NULL DEFAULT 0, event TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'queued', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE login_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, scope_key TEXT NOT NULL,
+			fail_count INTEGER NOT NULL DEFAULT 0, first_fail_at TEXT NOT NULL DEFAULT '',
+			last_fail_at TEXT NOT NULL DEFAULT '', locked_until TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL DEFAULT '')`,
 	} {
 		if _, err = db.Exec(ddl); err != nil {
 			t.Fatal(err)

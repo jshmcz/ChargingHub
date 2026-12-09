@@ -68,6 +68,7 @@ func newScenarioEnv(t *testing.T) *scenarioEnv {
 		created_at TEXT NOT NULL DEFAULT '')`); err != nil {
 		t.Fatal(err)
 	}
+	// 注：login_attempts（登录限流计数与锁定状态）由 newFundsTestDB 统一创建。
 
 	// 桩：在线、启用；两把枪
 	// last_seen_at 必须是「当前时间」——markOfflinePiles 按心跳超时把桩标记为 offline，
