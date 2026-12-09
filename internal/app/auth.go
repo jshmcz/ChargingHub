@@ -47,9 +47,43 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 
 	var userID int64
 	var hash, role, status, phone, email, name string
-	err := a.DB.QueryRow(`SELECT id,password_hash,role,status,phone,email,name FROM users WHERE phone=? OR email=? LIMIT 1`,
-		req.Username, req.Username).Scan(&userID, &hash, &role, &status, &phone, &email, &name)
-	if err != nil {
+	// 登录标识解析：手机号与邮箱**分别**精确查询。
+	//
+	// 早期实现是 `WHERE phone=? OR email=? LIMIT 1` —— 一条 OR 同时匹配两个字段，
+	// 命中哪一行完全取决于 SQLite 的执行计划：
+	//   - 某人的邮箱恰好等于另一个人的手机号 → 登录到别人账号；
+	//   - 邮箱在旧库里重复（users.email 原本没有唯一约束）→ 同样登录到别人账号。
+	//
+	// 现在两边各查一次：
+	//   - 只命中一侧 → 用那一侧（正常情况）；
+	//   - 两侧命中同一账号 → 用它（手机号与邮箱都属于该账号）；
+	//   - 两侧命中**不同**账号 → 拒绝登录。
+	//     此时输入既是一个账号的邮箱、又是另一个账号的手机号，
+	//     无法判断用户想登录哪个 —— 宁可不放行，也不能放行到错误账号。
+	var byPhoneID, byEmailID int64
+	var byPhoneHash, byEmailHash string
+	var byPhoneRole, byEmailRole, byPhoneStatus, byEmailStatus string
+	var byPhonePhone, byEmailPhone, byPhoneEmail, byEmailEmail, byPhoneName, byEmailName string
+
+	var phoneErr, emailErr error
+	var err error
+	phoneErr = a.DB.QueryRow(`SELECT id,password_hash,role,status,phone,email,name FROM users WHERE phone=?`,
+		req.Username).Scan(&byPhoneID, &byPhoneHash, &byPhoneRole, &byPhoneStatus, &byPhonePhone, &byPhoneEmail, &byPhoneName)
+	emailErr = a.DB.QueryRow(`SELECT id,password_hash,role,status,phone,email,name FROM users WHERE email=? AND email<>''`,
+		req.Username).Scan(&byEmailID, &byEmailHash, &byEmailRole, &byEmailStatus, &byEmailPhone, &byEmailEmail, &byEmailName)
+
+	switch {
+	case phoneErr == nil && emailErr == nil && byPhoneID != byEmailID:
+		// 输入同时是某个账号的手机号和另一个账号的邮箱：无法判定意图，拒绝。
+		writeErr(w, fail(401, "账号或密码错误"))
+		return
+	case phoneErr == nil:
+		userID, hash, role, status = byPhoneID, byPhoneHash, byPhoneRole, byPhoneStatus
+		phone, email, name = byPhonePhone, byPhoneEmail, byPhoneName
+	case emailErr == nil:
+		userID, hash, role, status = byEmailID, byEmailHash, byEmailRole, byEmailStatus
+		phone, email, name = byEmailPhone, byEmailEmail, byEmailName
+	default:
 		writeErr(w, fail(401, "账号或密码错误"))
 		return
 	}
@@ -178,6 +212,26 @@ type userReq struct {
 	ConfirmPhone string `json:"confirmPhone"`
 }
 
+// emailTakenBy 检查邮箱是否已被**其他**账号占用。
+//
+// users.email 现在有部分唯一索引（非空才唯一），写入冲突会直接抛 SQLite
+// 约束错误 → 500 + 内部 SQL 原文回显。写之前先查一次，把冲突转成
+// 409 + 明确文案，运营一眼就知道是哪个字段撞了。
+//
+// excludeUserID 为 0 表示新增（不排除任何已有账号）。
+func (a *App) emailTakenBy(email string, excludeUserID int64) (bool, error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return false, nil
+	}
+	var n int
+	err := a.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE email=? AND id<>?`, email, excludeUserID).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	var req userReq
 	if err := decodeJSON(r, &req); err != nil {
@@ -212,6 +266,17 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	if err == sql.ErrNoRows {
 		if req.Password == "" {
 			writeErr(w, fail(400, "首次创建用户必须设置密码"))
+			return
+		}
+		// 新建账号时邮箱也要查重：users.email 有非空唯一索引，
+		// 直接写入冲突会抛 SQLite 约束错误（500）。
+		taken, terr := a.emailTakenBy(req.Email, 0)
+		if terr != nil {
+			writeErr(w, terr)
+			return
+		}
+		if taken {
+			writeErr(w, fail(409, "该邮箱已被其他账号使用"))
 			return
 		}
 		hash, herr := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -250,6 +315,16 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 	if existingUser && req.Email != "" {
 		if current(r).Role != "super" {
 			writeErr(w, fail(403, "邮箱为全局信息，仅平台超管可修改"))
+			return
+		}
+		// 邮箱全局唯一：撞车时给出明确提示，而不是抛 SQLite 约束错误。
+		taken, terr := a.emailTakenBy(req.Email, userID)
+		if terr != nil {
+			writeErr(w, terr)
+			return
+		}
+		if taken {
+			writeErr(w, fail(409, "该邮箱已被其他账号使用"))
 			return
 		}
 		if _, _ = a.DB.Exec(`UPDATE users SET email=? WHERE id=?`, req.Email, userID); err != nil {
@@ -341,6 +416,18 @@ func (a *App) updateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if globalWritable {
+		// 邮箱全局唯一：撞车时给出明确提示，而不是抛 SQLite 约束错误。
+		if req.Email != "" {
+			taken, terr := a.emailTakenBy(req.Email, id)
+			if terr != nil {
+				writeErr(w, terr)
+				return
+			}
+			if taken {
+				writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+				return
+			}
+		}
 		if _, err = a.DB.Exec(`UPDATE users SET email=?,name=?,status=? WHERE id=?`, req.Email, req.Name, req.Status, id); err != nil {
 			writeErr(w, err)
 			return
@@ -443,6 +530,19 @@ func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
 	var adminID int64
 	err = tx.QueryRow(`SELECT id FROM users WHERE phone=?`, req.AdminPhone).Scan(&adminID)
 	if err == sql.ErrNoRows {
+		// 邮箱查重必须在同一事务内做：SQLite 单连接池下，
+		// 事务未提交时另开连接查询会互相等待（死锁）。
+		var taken int
+		if req.AdminEmail != "" {
+			if err = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE email=?`, req.AdminEmail).Scan(&taken); err != nil {
+				writeErr(w, err)
+				return
+			}
+			if taken > 0 {
+				writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+				return
+			}
+		}
 		res, err = tx.Exec(`INSERT INTO users(phone,email,password_hash,name,role,status,created_at) VALUES(?,?,?,?,?,?,?)`,
 			req.AdminPhone, req.AdminEmail, string(hash), req.AdminName, "user", "active", now())
 		if err != nil {
@@ -454,6 +554,15 @@ func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	} else if req.AdminEmail != "" {
+		var taken int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE email=? AND id<>?`, req.AdminEmail, adminID).Scan(&taken); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if taken > 0 {
+			writeErr(w, fail(409, "该邮箱已被其他账号使用"))
+			return
+		}
 		_, _ = tx.Exec(`UPDATE users SET email=? WHERE id=?`, req.AdminEmail, adminID)
 	}
 
