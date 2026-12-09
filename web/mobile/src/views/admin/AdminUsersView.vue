@@ -12,6 +12,7 @@ import {
   Popup,
   PullRefresh,
   Tag,
+  showConfirmDialog,
   showToast,
 } from 'vant'
 import { adminApi, type CreateUserPayload } from '@/api/admin'
@@ -173,6 +174,21 @@ async function submitRecharge(): Promise<void> {
   const amount = Number(rechargeForm.amountCents)
   if (!Number.isInteger(amount) || amount <= 0) {
     showToast('金额需为正整数（单位：分）')
+    return
+  }
+  const MAX_AMOUNT_CENTS = 100_000_000
+  if (amount > MAX_AMOUNT_CENTS) {
+    showToast(`单次金额不能超过 ${MAX_AMOUNT_CENTS / 100} 元`)
+    return
+  }
+  try {
+    await showConfirmDialog({
+      title: '充值确认',
+      message: `确认为「${user.name || user.phone}」充值 ${(amount / 100).toFixed(2)} 元？`,
+      confirmButtonText: '确认',
+      cancelButtonText: '取消',
+    })
+  } catch {
     return
   }
   recharging.value = true

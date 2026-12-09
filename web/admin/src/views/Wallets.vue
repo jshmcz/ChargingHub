@@ -134,7 +134,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { walletsApi } from '@/api/wallets'
 import { tenantsApi } from '@/api/tenants'
 import type { WalletOpPayload } from '@/api/wallets'
@@ -257,6 +257,15 @@ async function submit() {
     remark: form.remark,
   }
   if (auth.isSuper && form.tenantId > 0) payload.tenantId = form.tenantId
+  try {
+    await ElMessageBox.confirm(
+      `确认${opType.value === 'recharge' ? '充值' : '退款'} ¥${form.amountYuan}？此操作会直接变更用户余额。`,
+      opType.value === 'recharge' ? '充值确认' : '退款确认',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
   saving.value = true
   try {
     if (opType.value === 'recharge') await walletsApi.recharge(payload)

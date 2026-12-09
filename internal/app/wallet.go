@@ -394,7 +394,11 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		}
 	}
 	after := balance + amount
-	if after < 0 {
+	// 退款（sign<0）不得把余额退成负数；充值（sign>0）只是让余额增加，
+	// 即使充完仍为负数也合法 —— 结算允许负余额后，欠款必须允许分次小额冲抵，
+	// 否则用户得一次性足额还清，与「后续充值自动冲抵欠款」的设计相悖。
+	// 两道余额守卫都只在退款方向生效。
+	if sign < 0 && after < 0 {
 		writeErr(w, fail(409, "余额不足"))
 		return
 	}
@@ -404,10 +408,16 @@ func (a *App) walletMutation(w http.ResponseWriter, r *http.Request, kind string
 		writeErr(w, err)
 		return
 	}
-	// 余额用原子增量更新并带余额守卫：既避免并发覆盖（读-改-写丢更新），
-	// 也保证余额不会被写成负数。
-	res, err := tx.Exec(`UPDATE wallets SET balance_cents=balance_cents+?,updated_at=? WHERE id=? AND balance_cents+?>=0`,
-		amount, now(), wid, amount)
+	// 余额用原子增量更新，避免并发覆盖（读-改-写丢更新）。
+	// 退款方向带余额下限守卫（不得退成负）；充值方向无下限（可分次冲抵欠款）。
+	var res sql.Result
+	if sign < 0 {
+		res, err = tx.Exec(`UPDATE wallets SET balance_cents=balance_cents+?,updated_at=? WHERE id=? AND balance_cents+?>=0`,
+			amount, now(), wid, amount)
+	} else {
+		res, err = tx.Exec(`UPDATE wallets SET balance_cents=balance_cents+?,updated_at=? WHERE id=?`,
+			amount, now(), wid)
+	}
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -282,6 +282,14 @@ func (a *App) closeFailedStart(f struct {
 		if _, err = tx.Exec(`UPDATE orders SET pre_auth_released=1 WHERE id=? AND pre_auth_released=0`, f.id); err != nil {
 			return err
 		}
+	} else if f.released == 0 && f.preAuth == 0 {
+		// 没有预扣也要打收口标记：否则默认场站（preAuth=0）下启机失败且
+		// 首轮实时扣费前的订单，pre_auth_released 恒为 0，会被 reapFailedStartOrders
+		// 每 10 秒重复扫出，制造无效事务与日志刷屏；累积超过 LIMIT 200 后
+		// 真正需要退款的订单会被饿死。这里借该字段兼作「失败启动已收口」标记。
+		if _, err = tx.Exec(`UPDATE orders SET pre_auth_released=1 WHERE id=? AND pre_auth_released=0`, f.id); err != nil {
+			return err
+		}
 	}
 
 	// 2) 退回已实时扣走的钱。启机失败意味着用户根本没用上电，

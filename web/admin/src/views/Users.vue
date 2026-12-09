@@ -484,8 +484,19 @@ const rechargeForm = reactive({
   remark: '',
 })
 
+const MAX_AMOUNT_YUAN = 1_000_000
+
 const rechargeRules: FormRules = {
-  amountYuan: [{ required: true, message: '请输入充值金额', trigger: 'blur' }],
+  amountYuan: [
+    { required: true, message: '请输入充值金额', trigger: 'blur' },
+    {
+      validator: (_rule, value: number, callback: (e?: Error) => void) => {
+        if (value > MAX_AMOUNT_YUAN) callback(new Error(`单次金额不能超过 ${MAX_AMOUNT_YUAN} 元`))
+        else callback()
+      },
+      trigger: 'blur',
+    },
+  ],
 }
 
 const rechargeUserName = computed(() =>
@@ -502,6 +513,15 @@ async function submitRecharge() {
   if (!rechargingUser.value || !rechargeFormRef.value) return
   try {
     await rechargeFormRef.value.validate()
+  } catch {
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确认为「${rechargeUserName.value}」充值 ¥${rechargeForm.amountYuan}？`,
+      '充值确认',
+      { type: 'warning' },
+    )
   } catch {
     return
   }

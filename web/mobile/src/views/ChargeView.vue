@@ -72,11 +72,23 @@ const selectedGun = computed(
   () => gunOptions.value.find((item) => item.id === selectedGunId.value) || null,
 )
 
+// 展示面板用的订单：充电中 + 待结算。
+// 用户点「停止充电」后订单转 pending_settle，但钱已经实时扣了、
+// 桩端终值可能还没上报，此刻用户仍需要看到「已花了多少钱」。
+// 早期只筛 charging，停止瞬间整块金额面板消失，用户以为钱没了。
+const activeOrders = computed(() =>
+  orders.value.filter((item) => item.status === 'charging' || item.status === 'pending_settle'),
+)
 const chargingOrder = computed<Order | null>(() => {
-  const charging = orders.value.filter((item) => item.status === 'charging')
   return selectedGunId.value
-    ? charging.find((item) => item.gunId === selectedGunId.value) || null
-    : charging[0] || null
+    ? activeOrders.value.find((item) => item.gunId === selectedGunId.value) || null
+    : activeOrders.value[0] || null
+})
+
+// 只有真正在充电（charging）的订单才能被停止；pending_settle 已停止，不能再点停止。
+const stoppableOrder = computed<Order | null>(() => {
+  const order = chargingOrder.value
+  return order && order.status === 'charging' ? order : null
 })
 
 // 实时金额：充电中取「按当前电量算出的实时预估账单」，
@@ -265,6 +277,10 @@ async function startCharge(): Promise<void> {
 }
 
 async function stopCharge(): Promise<void> {
+  if (!stoppableOrder.value) {
+    showToast('当前没有正在充电的订单')
+    return
+  }
   if (!selectedGunId.value) {
     showToast('请先选择充电枪')
     return
@@ -292,8 +308,13 @@ async function stopCharge(): Promise<void> {
 }
 
 onMounted(async () => {
+  const generation = pollGeneration
   await load()
-  schedulePolling()
+  // load() 期间若组件已卸载（stopPolling 递增代际），不能再挂定时器 ——
+  // 否则页面销毁后仍每 5 秒打一次 /my/charging，后台空转耗电。
+  if (generation === pollGeneration) {
+    schedulePolling()
+  }
 })
 
 // 离开页面必须停掉轮询：否则定时器会一直跑，
@@ -348,7 +369,7 @@ onUnmounted(stopPolling)
         <Button v-if="isScanMode" plain type="primary" block round :loading="acting" :disabled="!scannedGun || !!scanError" @click="reserveCharge">
           预约充电
         </Button>
-        <Button plain type="danger" block round :disabled="!chargingOrder" @click="stopCharge">
+        <Button plain type="danger" block round :disabled="!stoppableOrder" @click="stopCharge">
           停止充电
         </Button>
       </div>

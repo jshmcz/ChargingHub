@@ -618,6 +618,12 @@ func (a *App) exportReconciliation(w http.ResponseWriter, r *http.Request) {
 		where += " AND l.tenant_id=?"
 		args = append(args, s.TenantID)
 	}
+	// 普通用户只能导出本人的对账数据，与 reconciliationReport/exportOrders 等接口一致。
+	// 早期这里只按 tenant_id 过滤，user 角色能导出本租户全部用户的姓名、手机号与余额。
+	if s.Role == "user" {
+		where += " AND l.tenant_user_id=?"
+		args = append(args, s.TenantUserID)
+	}
 	if start != "" {
 		where += " AND l.created_at>=?"
 		args = append(args, start)
