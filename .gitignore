@@ -3,11 +3,18 @@
 *.exe
 *.test
 
+# 环境变量与本地密钥：绝不进仓库
+.env
+.env.*
+!.env.example
+
 # 数据与运行产物
 data/
 *.db
 *.db-shm
 *.db-wal
+# 首次启动生成的初始口令文件
+initial-admin-password.txt
 
 # 前端
 node_modules/

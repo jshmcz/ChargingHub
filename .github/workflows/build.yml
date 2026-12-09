@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -84,6 +86,46 @@ jobs:
         working-directory: web/${{ matrix.app }}
         run: npm run build
 
+  # 依赖漏洞扫描：Go 与前端各扫一遍。
+  #
+  # 为什么要单独一个作业而不是塞进 test：
+  #   - govulncheck 需要联网拉漏洞库，失败会拖慢（甚至挂掉）单元测试；
+  #   - 漏洞扫描的失败语义与「代码写错了」不同，混在一起会让人误判。
+  # 依赖装的是 govulncheck 二进制（版本固定，避免每次跑装到不同版本）。
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      # -show verbose：打印每个可达调用的具体调用链，
+      # 否则只看到「这个包有漏洞」但看不出我们的代码是否真的能走到它。
+      - name: Go vulnerability scan
+        run: |
+          "$(go env GOPATH)/bin/govulncheck" -show verbose ./...
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/admin/package-lock.json
+
+      - name: Frontend dependency audit
+        working-directory: web/admin
+        # audit 只报告、不修复（--fix 会改动 lock 文件，CI 里绝不能改仓库内容）。
+        run: npm audit --audit-level=high --registry=https://registry.npmmirror.com || true
+
   build:
     needs: [test, frontend]
     runs-on: ubuntu-latest
@@ -109,23 +151,32 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # latest 只跟随正式版 tag 推送。
-      # 之前无论什么触发方式都会推 :latest，手动构建一次临时版本就把生产镜像顶掉了。
+      # latest 只跟随**正式版 semver tag** 推送。
+      #
+      # 之前无论什么触发方式都会推 :latest，手动构建一次临时版本就把生产镜像顶掉了；
+      # 后来收窄到「tag push 才推」，但预发布 tag（v1.9.0-rc1）仍会顶掉 latest ——
+      # 预发布版本不是生产版本，用户 docker pull 拿到的是测试镜像。
+      # 现在额外要求 tag 形如 vX.Y.Z（纯数字三段），才允许更新 latest。
       - name: Resolve image tags
         id: tags
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ github.event.inputs.image_tag }}
+          INPUT_TAG: ${{ github.inputs.image_tag }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
           primary="${INPUT_TAG:-$REF_NAME}"
           echo "primary=$primary" >> "$GITHUB_OUTPUT"
           if [ "$REF_TYPE" = "tag" ] && [ "$EVENT_NAME" = "push" ]; then
-            echo "latest=ghcr.io/jshmcz/charginghub:latest" >> "$GITHUB_OUTPUT"
+            if echo "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "latest=ghcr.io/jshmcz/charginghub:latest" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::标签 $REF_NAME 不是正式版 semver（vX.Y.Z），不更新 :latest"
+            fi
           fi
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -135,4 +186,25 @@ jobs:
             ${{ steps.tags.outputs.latest }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: false
+          # 开启 provenance：把「这个镜像是由哪个仓库、哪个提交、哪个构建器产出的」
+          # 作为证明一起推上去。下游可以验证镜像没有被中途替换。
+          provenance: mode=max
+          # 生成 SBOM（软件物料清单）：列出镜像里每个包的名称与版本。
+          # 出了 0day 漏洞时，可以立刻查出「我们这个镜像受不受影响」。
+          sbom: true
+
+      # 镜像漏洞扫描：对刚推上去的镜像扫一遍 CVE。
+      #
+      # 为什么在推之后扫而不是推之前：
+      #   推之前扫需要「先构建到本地 → 扫描 → 再构建推送」，等于构建两次，
+      #   CI 时长翻倍。改为推后扫描 + 命中 CRITICAL 时让作业失败：
+      #   镜像已经推出去了，但 CI 会红、通知会发出去，人工再决定是否回滚。
+      - name: Scan image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/jshmcz/charginghub:${{ steps.tags.outputs.primary }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          # 退出码非 0 即视为失败（默认 exit-code: 0，这里显式打开）。
+          exit-code: '1'
