@@ -64,8 +64,8 @@
         </el-table-column>
         <el-table-column label="合计金额" min-width="120">
           <template #default="{ row }">
-            <div>{{ formatCents(row.status === 'charging' ? (row.liveAmountCents ?? row.amountCents) : row.amountCents) }}</div>
-            <div v-if="row.status === 'charging'" class="text-muted text-small">实时预估</div>
+            <div>{{ formatCents(row.status === 'charging' || row.status === 'pending_settle' ? (row.liveAmountCents ?? row.amountCents) : row.amountCents) }}</div>
+            <div v-if="row.status === 'charging' || row.status === 'pending_settle'" class="text-muted text-small">实时预估</div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="130">

@@ -472,6 +472,9 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 建用户是权限授予源头，必须留痕。
+	a.auditRequest(r, auditUser, "user:"+itoa64(userID),
+		"created phone="+req.Phone+" role="+role+" tenant="+itoa64(tenantID))
 	// 钱包不在建用户时创建，改为租户首次充值时按当前租户自动创建。
 	writeJSON(w, http.StatusOK, map[string]any{"id": userID, "tenantUserId": tuID, "phone": req.Phone, "email": req.Email, "name": req.Name, "role": role})
 }
@@ -765,6 +768,9 @@ func (a *App) createTenant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 建租户会同时授予管理员权限，属于关键权限事件，必须留痕。
+	a.auditRequest(r, auditTenant, "tenant:"+itoa64(tenantID),
+		"created name="+req.Name+" admin="+req.AdminPhone)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": tenantID, "name": req.Name, "adminPhone": req.AdminPhone, "adminUserId": adminID,
 	})

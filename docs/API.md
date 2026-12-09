@@ -59,8 +59,8 @@
 
 用户由租户创建；**钱包在首次充值时自动创建**，建用户时不建：
 
-- `POST /api/users` body `{phone,email,password,name,confirmPhone?}` → `{id,phone,email,name}`
-  - 若该手机号已属于其他租户，须传 `confirmPhone` 且等于完整手机号才能关联到本租户（防止误把他人加进来）。未传时返回 409 提示。
+- `POST /api/users` body `{phone,email,password,name,role,tenantId?}` → `{id,tenantUserId,phone,email,name,role}`
+  - 手机号已属于其他租户/平台超管时返回 409：普通租户管理员不得复用他人账号；仅超管可发起、且仅限 `self_registered=1` 的用户，避免把平台级账号拉入租户。旧版 `confirmPhone` 字段已不再作为所有权凭证，保留仅为兼容旧客户端。
 - `GET /api/users?keyword=` → 用户列表（含钱包余额）
 - `PUT /api/users/{id}` body `{status,email,name}`
 
@@ -91,14 +91,14 @@
   - 另有 `firmwareVersion`、`health`（0~100 健康度）、`faultCount`、`faultNote` 等设备侧信息。
 - `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?,ratedPowerKw?,maintenanceStatus?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 14 位 = 场站 `areaCode`(6) + 全局流水(8，补 0)，对应云快充 V1.6 登录帧的 7 字节 BCD；枪编号 16 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
-  - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,gunCount,gunCodes[],qrTokens[]}`。
+  - 每把枪生成唯一 `qr_token`（仅用于按需下载二维码，不在创建响应里返回）。返回 `{deviceNo,gunCount,gunCodes[]}`。
     **桩没有密钥字段**：云快充 V1.6 登录帧（0x01）只含桩编号与 CRC，历史遗留的 `secret` 列已从数据库删除，接口也不再返回。
 - `PUT /api/piles/{id}` body `{enabled?,notifyEnabled?,maintenanceStatus?,ratedPowerKw?}` → 改启用开关、邮件通知开关、运维状态或额定功率。
   - `enabled=false` 表示**停用该桩**：不再接受新的充电启动（扫码启动、预约、预约到点自动启动都会被拒），但设备仍可连接并上报心跳，`status` 不受影响。停用不会中断进行中的订单。
   - `maintenanceStatus` 表达的是「这台桩现在不能用」：故障/检修中的桩同样拒绝新的充电启动与新预约，
     但与「停用」不同，它描述的是**现场状况**而不是运营决定。
   - 兼容旧客户端：仍接受 `status` 字段，`active`/`disabled` 会被翻译成 `enabled`；传 `pending`/`online`/`offline` 会被忽略（设备态只能由心跳维护）；其它取值返回 400。
-- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`、`pileEnabled`（所属桩是否启用）、`deviceStatus`（桩端上报的原始枪状态字节）、`faultCode`（桩端硬件故障码，0x00 表示无故障）、`lastReportAt`（最近一次遥测上报时间）
+- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`pileEnabled`（所属桩是否启用）、`deviceStatus`（桩端上报的原始枪状态字节）、`faultCode`（桩端硬件故障码，0x00 表示无故障）、`lastReportAt`（最近一次遥测上报时间）。`qrToken` 刻意不返回，仅通过 `/api/guns/{id}/qrcode` 按需下载二维码。
   - 同时带出所属桩的 `maintenanceStatus` / `ratedPowerKw` / `health` / `firmwareVersion` —— 用户端据此把故障桩标出来并禁用启动按钮。
 - `GET /api/guns/{id}/qrcode` → 该枪二维码 PNG（内容 = 全局域名 + `/m/#/charge?token=<qrToken>`，单个下载；需先配域名）
 

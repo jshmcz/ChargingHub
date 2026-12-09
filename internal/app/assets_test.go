@@ -58,3 +58,40 @@ func TestListStationsNoDeadlock(t *testing.T) {
 	}
 	t.Fatal("station 2 not found")
 }
+
+// 回归：H5 首页「空闲 N/M」依赖列表接口返回枪数统计。
+// 早期接口不带这两个字段，前端 fallback 恒为 0，所有场站都显示「空闲 0/0」。
+func TestListStationsReturnsGunCounts(t *testing.T) {
+	db := newFundsTestDB(t)
+	defer db.Close()
+	_, _ = db.Exec(`UPDATE stations SET name='测试站' WHERE id=1`)
+	_, _ = db.Exec(`INSERT INTO piles(id,tenant_id,station_id,device_no,status,enabled,maintenance_status) VALUES
+		(1,1,1,'44030000000001','online',1,'normal')`)
+	_, _ = db.Exec(`INSERT INTO guns(id,tenant_id,pile_id,gun_no,status) VALUES
+		(1,1,1,1,'idle'),(2,1,1,2,'charging')`)
+
+	a := &App{DB: db}
+	req := httptest.NewRequest("GET", "/api/stations", nil)
+	req = req.WithContext(contextWith(req, Session{Role: "tenant_admin", TenantID: 1}))
+	rr := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { a.listStations(rr, req); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listStations deadlocked")
+	}
+	var resp struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err, rr.Body.String())
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("want 1 station, got %d", len(resp.Data))
+	}
+	m := resp.Data[0]
+	if m["totalGuns"] != float64(2) || m["availableGuns"] != float64(1) {
+		t.Fatalf("gun counts wrong: total=%v idle=%v", m["totalGuns"], m["availableGuns"])
+	}
+}

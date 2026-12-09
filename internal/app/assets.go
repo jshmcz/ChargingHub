@@ -40,7 +40,7 @@ type Station struct {
 	MinFeeCents int64
 	// MaxFeeCents 封顶价（分）：单笔订单费用上限，0 = 不封顶。
 	MaxFeeCents int64
-	Status       string
+	Status      string
 }
 
 type tariffPeriodReq struct {
@@ -387,11 +387,37 @@ func (a *App) listStations(w http.ResponseWriter, r *http.Request) {
 	}
 	prows.Close()
 
+	// 枪数统计：H5 首页要在场站列表上直接显示「空闲 N/M」。
+	// 早期列表接口不带枪数据，前端 fallback 恒为空数组 → 所有场站都显示「空闲 0/0」，
+	// 用户误以为无枪可用。一次聚合查询避免 N+1（单连接池下尤其重要）。
+	type gunCounts struct{ total, idle int64 }
+	countsByStation := make(map[int64]gunCounts)
+	grows, gerr := a.DB.Query(`SELECT p.station_id,COUNT(g.id),
+		COALESCE(SUM(CASE WHEN g.status='idle' AND p.enabled=1 AND p.maintenance_status='normal' THEN 1 ELSE 0 END),0)
+		FROM piles p LEFT JOIN guns g ON g.pile_id=p.id GROUP BY p.station_id`)
+	if gerr == nil {
+		for grows.Next() {
+			var sid int64
+			var c gunCounts
+			if grows.Scan(&sid, &c.total, &c.idle) == nil {
+				countsByStation[sid] = c
+			}
+		}
+		grows.Close()
+	}
+
 	out := make([]map[string]any, 0)
 	cnNow := time.Now().In(time.FixedZone("CST", 8*3600))
 	for _, st := range stations {
 		m := stationMap(st)
 		m["tenantName"] = tenantNames[st.ID]
+		if c, ok := countsByStation[st.ID]; ok {
+			m["totalGuns"] = c.total
+			m["availableGuns"] = c.idle
+		} else {
+			m["totalGuns"] = 0
+			m["availableGuns"] = 0
+		}
 		// 分时场站额外返回当前时段实际执行的价格，便于列表直接展示。
 		if st.TariffMode == "tou" {
 			if p := periodAt(cnNow, periodsByStation[st.ID]); p != nil {
@@ -585,6 +611,12 @@ func (a *App) updateStation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 改价必须留痕：费率直接决定用户账单，事故后要能回答「谁在何时把电价改成了多少」。
+	// 早期 auditTariff 常量定义了却没有任何调用点，改价事件只随请求日志丢失。
+	a.auditRequest(r, auditTariff, "station:"+itoa64(id),
+		"price="+itoa64(req.PriceCentsPerKWh)+" service="+itoa64(req.ServiceFeeCentsPerKWh)+
+			" loss="+strconv.FormatFloat(req.LossPercent, 'f', 1, 64)+" mode="+req.TariffMode+
+			" free="+itoa(req.FreeMinutes)+" min="+itoa64(req.MinFeeCents)+" max="+itoa64(req.MaxFeeCents))
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -875,7 +907,7 @@ func (a *App) listGuns(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, map[string]any{"id": id, "pileId": pileID, "gunNo": gunNo, "gunCode": gunCode,
 			"status": status, "deviceNo": deviceNo, "stationName": stationName, "stationId": station,
-			"pileEnabled": enabled == 1,
+			"pileEnabled":  enabled == 1,
 			"deviceStatus": deviceStatus, "faultCode": faultCode, "lastReportAt": lastReportAt,
 			"maintenanceStatus": maintenance, "maintenanceText": pileMaintenanceText[maintenance],
 			"ratedPowerKw": ratedPower, "health": health, "firmwareVersion": firmware})

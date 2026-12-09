@@ -31,9 +31,9 @@
 ## 本地运行
 
 ```bash
-# 后端
+# 后端（本地开发：SECRET_KEY 必须设置，或用 ALLOW_INSECURE_SECRET=true 临时跳过，仅限本地）
 go mod tidy
-go run ./cmd/server
+SECRET_KEY=dev-local-only-change-me go run ./cmd/server
 
 # 前端开发（两个终端）
 cd web/admin && npm install && npm run dev

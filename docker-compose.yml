@@ -14,9 +14,10 @@ services:
       #   openssl rand -hex 32
       # 未设置或仍是占位值时服务会拒绝启动（fail-fast），避免带着公开已知的密钥上线。
       SECRET_KEY: "${SECRET_KEY:?请先设置 SECRET_KEY 环境变量，例如 openssl rand -hex 32}"
-      # 首次部署创建超管时使用的初始口令；留空则自动生成一次性随机口令并打印到日志。
+      # 首次部署创建超管时使用的初始口令；留空则自动生成一次性随机口令，
+      # 写到数据库同目录的 initial-admin-password.txt（权限 0600，不再打印到日志）。
       ADMIN_INITIAL_PASSWORD: "${ADMIN_INITIAL_PASSWORD:-}"
-      # 允许的跨域来源，逗号分隔；留空表示不限制（仅建议内网自用时留空）。
+      # 允许的跨域来源，逗号分隔；留空表示**拒绝一切跨域**（默认安全，需跨域时显式配置白名单）。
       CORS_ORIGIN: "${CORS_ORIGIN:-}"
       # 登录限流：账号维度（防定向爆破）与 IP 维度（防喷洒攻击），
       # 任一维度达到阈值即锁定并返回 429。阈值与锁定时长可通过环境变量调整。

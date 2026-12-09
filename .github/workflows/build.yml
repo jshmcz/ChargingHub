@@ -161,7 +161,7 @@ jobs:
         id: tags
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ github.inputs.image_tag }}
+          INPUT_TAG: ${{ inputs.image_tag }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |

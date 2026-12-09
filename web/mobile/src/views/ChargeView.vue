@@ -104,19 +104,34 @@ const POLL_FAST = 5000
 const POLL_SLOW = 15000
 let pollTimer: number | null = null
 let pollDelay = POLL_SLOW
+// 轮询代数：每次停止（含组件卸载）都自增。
+// 请求在途时卸载 → stopPolling 只能清掉已建的 timer，
+// 请求返回后若没有这个代际校验，schedulePolling 会重新挂上定时器，
+// 页面都销毁了还在后台每 5 秒打接口。
+let pollGeneration = 0
 
-function stopPolling(): void {
+function clearTimer(): void {
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
+function stopPolling(): void {
+  pollGeneration++
+  clearTimer()
+}
+
 function schedulePolling(): void {
-  stopPolling()
+  clearTimer()
+  const generation = pollGeneration
   pollTimer = window.setTimeout(async () => {
     await pollCharging()
-    schedulePolling()
+    // 只有代际没变才续接：请求在途时若组件卸载（stopPolling 递增代际），
+    // 这里就不再挂下一轮，避免页面销毁后仍在后台轮询。
+    if (generation === pollGeneration) {
+      schedulePolling()
+    }
   }, pollDelay)
 }
 

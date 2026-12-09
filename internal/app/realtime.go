@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"fmt"
 	"strconv"
 	"time"
@@ -213,6 +214,115 @@ func (a *App) realtimeChargeOrder(orderID int64) error {
 	}
 	a.logf("realtime charge order=%d tenant=%d user=%d energyWh=%d deduct=%d balance=%d->%d live=%d",
 		orderID, tenantID, tuID, energyWh, deduct, balance, newBalance, liveAmount)
+	return nil
+}
+
+// reapFailedStartOrders 收口「桩端拒绝启机」的 stopped 订单资金。
+//
+// 背景：设备网关在桩回 0x33 失败（未插枪/枪已在充电/设备故障/离线）时，
+// 会把订单置为 stopped、枪置 idle。但 stopped 既不在结算调度器的处理范围
+// （只扫 pending_settle），也不在实时扣费范围（只扫 charging），
+// 成了一个「资金黑洞」：
+//   - 预扣冻结额永久挂在钱包上，用户可用余额归零，退款又被 frozen>0 硬拦；
+//   - 实时扣减已经扣走的钱没有任何退回路径（启机失败根本没充上电）；
+//   - 预约单仍是 active，gunBusy 判枪忙、cancelReservation 又只允许 pending，
+//     该枪永久锁死。
+//
+// 这里在 app 层统一收口（设备网关不依赖 app，账本不变量只由 app 负责）：
+// 事务内解冻预扣 + 退回实时已扣款（写正数 consume 流水，保证 I1 成立）
+// + 关预约 + 打冲销标记。单号 FS<订单号> 由服务端生成，客户端无法占用。
+func (a *App) reapFailedStartOrders() {
+	rows, err := a.DB.Query(`SELECT o.id,o.tenant_id,o.tenant_user_id,
+		COALESCE(o.pre_auth_cents,0),o.pre_auth_released,COALESCE(o.realtime_paid_cents,0),o.gun_id
+		FROM orders o WHERE o.status='stopped' AND (o.pre_auth_released=0 OR COALESCE(o.realtime_paid_cents,0)>0)
+		LIMIT 200`)
+	if err != nil {
+		return
+	}
+	type failed struct {
+		id, tid, tu, preAuth, released, paid, gunID int64
+	}
+	var list []failed
+	for rows.Next() {
+		var f failed
+		if rows.Scan(&f.id, &f.tid, &f.tu, &f.preAuth, &f.released, &f.paid, &f.gunID) == nil {
+			list = append(list, f)
+		}
+	}
+	rows.Close()
+
+	for _, f := range list {
+		if err := a.closeFailedStart(f); err != nil {
+			a.logf("failed-start order %d cleanup deferred: %v", f.id, err)
+		}
+	}
+}
+
+// closeFailedStart 对单笔 stopped 订单做原子资金收口。
+func (a *App) closeFailedStart(f struct {
+	id, tid, tu, preAuth, released, paid, gunID int64
+}) error {
+	tx, err := a.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var wid, balance int64
+	if err = tx.QueryRow(`SELECT id,balance_cents FROM wallets WHERE tenant_id=? AND tenant_user_id=?`,
+		f.tid, f.tu).Scan(&wid, &balance); err != nil {
+		return err
+	}
+
+	// 1) 解冻预扣。冻结额不是余额，不写流水，I1 不受影响。
+	if f.released == 0 && f.preAuth > 0 {
+		if err = releasePreAuth(tx, wid, f.preAuth); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE orders SET pre_auth_released=1 WHERE id=? AND pre_auth_released=0`, f.id); err != nil {
+			return err
+		}
+	}
+
+	// 2) 退回已实时扣走的钱。启机失败意味着用户根本没用上电，
+	//    这笔钱必须原样退回。流水金额为正、余额增加，kind 仍记 consume
+	//    （与结算阶段「多收退回」同口径），保证 Σ流水仍等于实际消费。
+	if f.paid > 0 {
+		bizNo := "FS" + strconv.FormatInt(f.id, 10)
+		var exists int64
+		err = tx.QueryRow(`SELECT id FROM wallet_ledgers WHERE tenant_id=? AND biz_no=?`, f.tid, bizNo).Scan(&exists)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == sql.ErrNoRows {
+			after := balance + f.paid
+			if _, err = tx.Exec(`INSERT INTO wallet_ledgers(tenant_id,wallet_id,tenant_user_id,kind,amount_cents,balance_after,
+				method,voucher_no,remark,operator_id,biz_no,created_at)
+				VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, f.tid, wid, f.tu, "consume", f.paid, after,
+				"system", "", "启机失败退回实时扣款", 0, bizNo, now()); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`UPDATE wallets SET balance_cents=balance_cents+?,updated_at=? WHERE id=?`,
+				f.paid, now(), wid); err != nil {
+				return err
+			}
+		}
+		// 避免下一轮重复退：把 orders.realtime_paid_cents 清零。
+		if _, err = tx.Exec(`UPDATE orders SET realtime_paid_cents=0,live_amount_cents=0 WHERE id=?`, f.id); err != nil {
+			return err
+		}
+	}
+
+	// 3) 关预约：stopped 订单对应的预约若为 active，gunBusy 会一直判枪忙。
+	if _, err = tx.Exec(`UPDATE reservations SET status='cancelled',closed_at=? WHERE gun_id=? AND status='active'`,
+		now(), f.gunID); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	a.logf("failed-start order %d cleaned: preAuth=%d paid=%d tenant=%d user=%d",
+		f.id, f.preAuth, f.paid, f.tid, f.tu)
 	return nil
 }
 

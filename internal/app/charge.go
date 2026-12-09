@@ -542,6 +542,9 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 人工结算单独留痕：settleOrder 记的是系统结算事件，
+	// 这里补记「谁手动触发的」，两者共同构成完整审计链。
+	a.auditRequest(r, auditSettle, "order:"+strconv.FormatInt(id, 10), "manual=true")
 	writeJSON(w, http.StatusOK, true)
 }
 
@@ -730,6 +733,12 @@ func (a *App) settleOrder(orderID int64) error {
 			"，合计 "+moneyText(amount)+"，余额 "+moneyText(after)+"。", gunID)
 	a.logf("settle order=%d tenant=%d user=%d energyWh=%d amount=%d paidRealtime=%d delta=%d balance=%d->%d",
 		orderID, tenantID, tuID, energyWh, amount, paidRealtime, delta, balance, after)
+	// 结算是资金变动事件，必须进审计表。调度器/看门狗触发时没有 HTTP 请求，
+	// 直接用 writeAudit 记系统操作者（operator=0），人工结算的审计在 manualSettle 单独记。
+	a.writeAudit(auditEntry{TenantID: tenantID, Operator: 0, Role: "system",
+		Action: auditSettle, Target: "order:" + strconv.FormatInt(orderID, 10),
+		Detail: "amount=" + strconv.FormatInt(amount, 10) + " energyWh=" + strconv.FormatInt(energyWh, 10) +
+			" paidRealtime=" + strconv.FormatInt(paidRealtime, 10) + " delta=" + strconv.FormatInt(delta, 10)})
 	return nil
 }
 
@@ -868,6 +877,11 @@ func (a *App) schedulerTick() {
 
 	// 掉线看门狗：把「卡在 charging」的订单收口。
 	a.reapStaleChargingOrders()
+
+	// 启机失败收口：桩回 0x33 失败后订单置 stopped，
+	// 但 stopped 既不在结算范围也不在实时扣费范围，必须单独冲销
+	// 预扣冻结额与已实时扣走的钱，并关闭仍 active 的预约单。
+	a.reapFailedStartOrders()
 
 	// 充电实时扣费：钱包余额随电量实时下降（用户端也能实时看到已花费金额）。
 	//

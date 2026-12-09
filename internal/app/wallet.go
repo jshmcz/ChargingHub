@@ -239,17 +239,19 @@ func (a *App) myLedgers(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, kind2 int64
+		var id int64
+		var kind string
 		var method, voucher, remark, bizNo, created, operatorName, operatorPhone, name, phone string
 		var amount, after, operatorID int64
-		if err = rows.Scan(&id, &kind2, &amount, &after, &method, &voucher, &remark, &bizNo, &created,
+		if err = rows.Scan(&id, &kind, &amount, &after, &method, &voucher, &remark, &bizNo, &created,
 			&operatorID, &operatorName, &operatorPhone, &name, &phone); err != nil {
 			writeErr(w, err)
 			return
 		}
-		kind := kind2
 		// id 是流水主键。早期个人流水接口不返回它，
 		// 前端拿不到唯一标识，只能按索引去重 —— 分页后同一条流水会重复出现。
+		// kind 是 TEXT（recharge/consume/refund），必须按字符串扫描：
+		// 早期误写成 int64，只要有流水就 Scan 失败 → 500，H5 流水页整页不可用。
 		out = append(out, map[string]any{"id": id, "kind": kind, "type": kind, "amountCents": amount, "balanceAfter": after,
 			"method": method, "voucherNo": voucher, "remark": remark, "bizNo": bizNo, "createdAt": created,
 			"name": name, "phone": phone,

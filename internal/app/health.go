@@ -28,12 +28,13 @@ func contextWithTimeout(r *http.Request, d time.Duration) (context.Context, cont
 // 详细原因写进日志。
 func (a *App) healthz(w http.ResponseWriter, r *http.Request) {
 	type result struct {
-		Status  string `json:"status"`
-		DB      string `json:"db"`
-		Version string `json:"version"`
-		Time    string `json:"time"`
+		Status string `json:"status"`
+		DB     string `json:"db"`
+		Time   string `json:"time"`
 	}
-	out := result{Status: "ok", DB: "ok", Version: a.Cfg.Version, Time: clock.NowString()}
+	// version 不再对外回显：未鉴权的 /healthz 暴露构建版本，
+	// 便于攻击者按版本号匹配已知 CVE。版本仍由构建注入、在启动日志里可见。
+	out := result{Status: "ok", DB: "ok", Time: clock.NowString()}
 
 	ctx, cancel := contextWithTimeout(r, 2*time.Second)
 	defer cancel()

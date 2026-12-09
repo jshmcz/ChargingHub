@@ -10,10 +10,12 @@ const loading = ref(true)
 const refreshing = ref(false)
 
 // 金额展示口径：
-// 充电中显示「实时金额」（按当前电量算出的实时预估账单，与用户端实时扣减同源），
+// 充电中 / 待结算显示「实时金额」（按当前电量算出的实时预估账单，与用户端实时扣减同源），
 // 结算后显示最终账单金额。
+// pending_settle 也要用实时金额：用户点停止后到结算前（最长 24h）钱包已被实时扣款，
+// 若显示 0 元，用户会以为没扣钱或系统故障。后端在该状态同样返回 liveAmountCents。
 function displayAmount(item: Order): number {
-  if (item.status === 'charging') {
+  if (item.status === 'charging' || item.status === 'pending_settle') {
     return item.liveAmountCents ?? item.amountCents ?? 0
   }
   return item.amountCents ?? 0
@@ -58,7 +60,7 @@ onMounted(load)
                   </Tag>
                   <span :class="item.status === 'settled' ? 'muted' : 'money'">
                     ¥{{ formatCents(displayAmount(item)) }}
-                    <template v-if="item.status === 'charging'">（实时）</template>
+                    <template v-if="item.status === 'charging' || item.status === 'pending_settle'">（实时）</template>
                   </span>
                 </div>
               </template>

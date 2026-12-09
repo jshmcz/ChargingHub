@@ -207,7 +207,7 @@ func (a *App) settlePreAuthInTx(tx *sql.Tx, orderID, walletID int64) error {
 //	因此预估金额统一减去该订单已实时扣减的额度。
 func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error) {
 	rows, err := tx.Query(`SELECT o.id,o.energy_wh,o.energy_final,o.pre_auth_cents,o.pre_auth_released,
-		COALESCE(o.realtime_paid_cents,0),
+		COALESCE(o.realtime_paid_cents,0),COALESCE(o.live_amount_cents,0),
 		COALESCE(s.price_cents_per_kwh,0),COALESCE(s.service_fee_cents_per_kwh,0),COALESCE(s.loss_percent,0)
 		FROM orders o LEFT JOIN stations s ON s.id=o.station_id
 		WHERE o.tenant_id=? AND o.tenant_user_id=? AND o.status IN ('charging','pending_settle')`, tenantID, tuID)
@@ -217,19 +217,18 @@ func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error
 	defer rows.Close()
 	var total int64
 	for rows.Next() {
-		var id, energyWh, preAuth, preAuthRel, realtimePaid, price, svc int64
+		var id, energyWh, preAuth, preAuthRel, realtimePaid, liveAmount, price, svc int64
 		var energyFin int
 		var loss float64
-		if err = rows.Scan(&id, &energyWh, &energyFin, &preAuth, &preAuthRel, &realtimePaid, &price, &svc, &loss); err != nil {
+		if err = rows.Scan(&id, &energyWh, &energyFin, &preAuth, &preAuthRel, &realtimePaid, &liveAmount, &price, &svc, &loss); err != nil {
 			return 0, err
 		}
 		// 预扣额已被冻结的部分不重复计入：frozen 检查已覆盖。
 		if preAuthRel == 0 {
 			total += preAuth
 		}
-		// 电量尚未确认时无法预估，只用预扣额兜底。
+		// 电量已终值确认（0x3B 已到）：按电量与单价精确预估最终账单。
 		if energyFin == 1 && energyWh > 0 {
-			// 电量终值已确认：按计费电量（表计电量 ×(1+损耗)）与单价预估。
 			billed := energyWh
 			if loss > 0 {
 				billed = int64(float64(energyWh) * (1 + loss/100))
@@ -238,6 +237,13 @@ func (a *App) reservedAmountInTx(tx *sql.Tx, tenantID, tuID int64) (int64, error
 			if remaining > 0 {
 				total += remaining
 			}
+		} else if liveAmount > realtimePaid {
+			// 电量未确认（charging / 用户刚停止等 0x3B）：
+			// 早期这里直接跳过预估，默认场站 preAuth=0 时预留额度为 0，
+			// 用户可把余额退到 0，而实时扣减已无来源、结算全额补扣必然透支。
+			// live_amount_cents 是调度器按同一套计费规则算出的「此刻拔枪账单」，
+			// 减去已实时扣走的 realtime_paid_cents 才是还需预留的金额。
+			total += liveAmount - realtimePaid
 		}
 	}
 	if err = rows.Err(); err != nil {
