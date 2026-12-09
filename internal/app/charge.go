@@ -455,16 +455,25 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 //  3. 幂等：同一订单只能产生一笔消费流水（biz_no 唯一）。
 func (a *App) settleOrder(orderID int64) error {
 	var tenantID, tuID, stationID, energyWh, gunID int64
-	var price, serviceFee int64
-	var loss float64
-	var mode string
+	var snapshotRaw string
 	var stationOverdraft int64
+	// 费率取订单的快照（建单瞬间冻结），而不是场站当前值：
+	// 充电期间改价会追溯影响进行中的订单。
+	//
+	// 老订单没有快照（空串），回退到场站当前费率，保持向后兼容。
 	err := a.DB.QueryRow(`SELECT o.tenant_id,o.tenant_user_id,o.station_id,o.energy_wh,o.gun_id,
-		s.price_cents_per_kwh,s.service_fee_cents_per_kwh,s.loss_percent,s.tariff_mode,s.max_overdraft_cents
-		FROM orders o JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
-		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &price, &serviceFee, &loss, &mode, &stationOverdraft)
+		o.tariff_snapshot,COALESCE(s.max_overdraft_cents,0)
+		FROM orders o LEFT JOIN stations s ON s.id=o.station_id WHERE o.id=?`, orderID).
+		Scan(&tenantID, &tuID, &stationID, &energyWh, &gunID, &snapshotRaw, &stationOverdraft)
 	if err != nil {
 		return err
+	}
+	snap, hasSnap := parseSnapshot(snapshotRaw)
+	if !hasSnap {
+		snap, err = loadStationTariff(a.DB, stationID)
+		if err != nil {
+			return err
+		}
 	}
 	// 已被他人结算过就直接返回，避免重复扣款。
 	var settledStatus string
@@ -473,7 +482,7 @@ func (a *App) settleOrder(orderID int64) error {
 		return nil
 	}
 
-	bd, err := calcCharge(a.DB, orderID, stationID, energyWh, mode, price, serviceFee, loss)
+	bd, err := calcCharge(a.DB, orderID, energyWh, snap)
 	if err != nil {
 		return err
 	}

@@ -56,6 +56,7 @@ func newFundsTestDB(t *testing.T) *sql.DB {
 			trade_no TEXT NOT NULL DEFAULT '', pre_auth_cents INTEGER NOT NULL DEFAULT 0,
 			pre_auth_released INTEGER NOT NULL DEFAULT 0, energy_final INTEGER NOT NULL DEFAULT 0,
 			settle_retry_at TEXT NOT NULL DEFAULT '', settle_attempts INTEGER NOT NULL DEFAULT 0,
+			tariff_snapshot TEXT NOT NULL DEFAULT '',
 			last_report_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE energy_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
 			at TEXT NOT NULL DEFAULT '', cumulative_wh INTEGER NOT NULL DEFAULT 0)`,

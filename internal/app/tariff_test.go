@@ -3,6 +3,7 @@ package app
 import (
 	"database/sql"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -73,7 +74,7 @@ func TestCalcChargeFlat(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
 	// 单一模式：5000Wh × 150分/度 = 750分；服务费 5000×50/1000=250分
-	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50, 0)
+	bd, err := calcCharge(db, 1, 5000, TariffSnapshot{Mode: "flat", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50, LossPercent: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +86,14 @@ func TestCalcChargeFlat(t *testing.T) {
 func TestCalcChargeTouWithSnapshots(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
-	// 场站 1，分时段：峰 08:00-22:00 电价200服务费100；谷 22:00-06:00 电价80服务费20
-	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
-		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z'),
-		(1,'谷','22:00','06:00',80,20,1,'2026-01-01T00:00:00Z')`)
+	// 快照携带的分时段：峰 08:00-22:00 电价200服务费100；谷 22:00-06:00 电价80服务费20
+	snap := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50,
+		Periods: []TariffPeriod{
+			{Name: "峰", Start: "08:00", End: "22:00", PriceCentsPerKWh: 200, ServiceCentsPerKWh: 100},
+			{Name: "谷", Start: "22:00", End: "06:00", PriceCentsPerKWh: 80, ServiceCentsPerKWh: 20},
+		},
+	}
 	// 订单 1 的快照：
 	// 10:00 累计 0Wh
 	// 11:00 累计 3000Wh  → 差 3000Wh 归峰段(10:00) → 电费 3000*200/1000=600，服务费 3000*100/1000=300
@@ -107,7 +112,7 @@ func TestCalcChargeTouWithSnapshots(t *testing.T) {
 		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, s.at, s.wh)
 	}
 	// 总电量 8000Wh
-	bd, err := calcCharge(db, 1, 1, 8000, "tou", 150, 50, 0)
+	bd, err := calcCharge(db, 1, 8000, snap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +135,7 @@ func TestCalcChargeTouFallbackNoSnapshots(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
 	// 分时模式但无快照 → 回退到统一电价
-	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50, 0)
+	bd, err := calcCharge(db, 1, 5000, TariffSnapshot{Mode: "tou", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50, LossPercent: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +168,7 @@ func TestCalcChargeFlatWithLoss(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
 	// 表计 5000Wh，损耗 5% → 计费 5250Wh
-	bd, err := calcCharge(db, 1, 1, 5000, "flat", 150, 50, 5)
+	bd, err := calcCharge(db, 1, 5000, TariffSnapshot{Mode: "flat", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50, LossPercent: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,12 +183,16 @@ func TestCalcChargeFlatWithLoss(t *testing.T) {
 func TestCalcChargeTouWithLoss(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
-	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
-		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z')`)
+	snap := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50, LossPercent: 10,
+		Periods: []TariffPeriod{
+			{Name: "峰", Start: "08:00", End: "22:00", PriceCentsPerKWh: 200, ServiceCentsPerKWh: 100},
+		},
+	}
 	_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES
 		(1,'2026-01-01T10:00:00+08:00',0),(1,'2026-01-01T11:00:00+08:00',3000)`)
 	// 差值 3000Wh，损耗 10% → 每段计费 3300Wh；电费 660，服务费 330
-	bd, err := calcCharge(db, 1, 1, 3000, "tou", 150, 50, 10)
+	bd, err := calcCharge(db, 1, 3000, snap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,12 +207,16 @@ func TestCalcChargeTouWithLoss(t *testing.T) {
 func TestCalcChargeTouGapFills(t *testing.T) {
 	db := newTariffTestDB(t)
 	defer db.Close()
-	_, _ = db.Exec(`INSERT INTO station_tariffs(station_id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh,enabled,created_at) VALUES
-		(1,'峰','08:00','22:00',200,100,1,'2026-01-01T00:00:00Z')`)
+	snap := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50,
+		Periods: []TariffPeriod{
+			{Name: "峰", Start: "08:00", End: "22:00", PriceCentsPerKWh: 200, ServiceCentsPerKWh: 100},
+		},
+	}
 	_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES
 		(1,'2026-01-01T10:00:00+08:00',0),(1,'2026-01-01T11:00:00+08:00',3000)`)
 	// 总电量 5000，但快照只覆盖 3000，剩余 2000 应按默认电价 150/服务费50 补齐
-	bd, err := calcCharge(db, 1, 1, 5000, "tou", 150, 50, 0)
+	bd, err := calcCharge(db, 1, 5000, snap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +254,109 @@ func TestValidatePeriodsAllowsSameNameSamePrice(t *testing.T) {
 	}
 	if err := validatePeriods(periods); err != nil {
 		t.Fatalf("same period name with same price should be allowed, got: %v", err)
+	}
+}
+
+// TestCalcChargeTouNoRoundingLoss 回归：TOU 逐段计费不能因整除而少收。
+//
+// 早期实现每段各自做一次 `Wh*price/1000` 整数除法，每段最多丢 0.999 分。
+// 48 段（协议 0x0A 的半小时段数）累计可少收约 24 分/单 —— 用户被系统性少收钱，
+// 且与 flat 模式（总量×单价/1000 只整除一次）口径不一致。
+//
+// 现在改为：各段累加分子（Wh×分/度），最后统一除以 1000。
+// 断言：48 段的总费用必须等于「总电量×单价/1000」，一分不差。
+func TestCalcChargeTouNoRoundingLoss(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	snap := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: 150, ServiceCentsPerKWh: 50,
+		Periods: []TariffPeriod{
+			{Name: "谷", Start: "00:00", End: "24:00", PriceCentsPerKWh: 38, ServiceCentsPerKWh: 13},
+		},
+	}
+	// 构造 48 段快照，每段 1000Wh，总计 48000Wh。
+	// 单价 38 分/度、服务费 13 分/度：1000Wh 的电费 38 分整除不丢，
+	// 但服务费 1000×13/1000 = 13 分整除也不丢 —— 换成能丢分的价格才测得出来。
+	// 这里用电价 133 分/度、服务费 67 分/度：
+	//   1000×133/1000 = 133（整除不丢）
+	// 需要每段电量除以 1000 后不能整除，故用 999Wh/段。
+	_ = snap
+	snap2 := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: 133, ServiceCentsPerKWh: 67,
+		Periods: []TariffPeriod{
+			{Name: "谷", Start: "00:00", End: "24:00", PriceCentsPerKWh: 133, ServiceCentsPerKWh: 67},
+		},
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cum := int64(0)
+	for i := 0; i < 48; i++ {
+		cum += 999
+		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, at, cum)
+	}
+	bd, err := calcCharge(db, 1, cum, snap2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bd.Segments) != 48 {
+		t.Fatalf("want 48 segments, got %d", len(bd.Segments))
+	}
+	// 期望：总电量 47952Wh，电费 47952×133/1000 = 6377 分（整除一次）
+	wantEnergy := cum * 133 / 1000
+	wantService := cum * 67 / 1000
+	if bd.EnergyFeeCents != wantEnergy {
+		t.Fatalf("energy fee rounding loss: got %d want %d (diff %d)",
+			bd.EnergyFeeCents, wantEnergy, bd.EnergyFeeCents-wantEnergy)
+	}
+	if bd.ServiceFeeCents != wantService {
+		t.Fatalf("service fee rounding loss: got %d want %d (diff %d)",
+			bd.ServiceFeeCents, wantService, bd.ServiceFeeCents-wantService)
+	}
+	// 各段展示金额之和必须等于总额（明细与总额自洽，用户看账单不会发现对不上）。
+	var segEnergy, segService int64
+	for _, s := range bd.Segments {
+		segEnergy += s.EnergyFee
+		segService += s.ServiceFee
+	}
+	if segEnergy != bd.EnergyFeeCents || segService != bd.ServiceFeeCents {
+		t.Fatalf("segment sum != total: segments %d/%d vs total %d/%d",
+			segEnergy, segService, bd.EnergyFeeCents, bd.ServiceFeeCents)
+	}
+}
+
+// TestCalcChargeTouTotalMatchesFlat 同口径校验：
+// 同一笔电量，分时模式与统一电价模式算出的总费用必须一致。
+//
+// 早期实现里两者口径不同（TOU 每段整除、flat 整体整除），
+// 运营切换费率模式会凭空多收或少收钱。
+func TestCalcChargeTouTotalMatchesFlat(t *testing.T) {
+	db := newTariffTestDB(t)
+	defer db.Close()
+	const price, svc = 133, 67
+	flat := TariffSnapshot{Mode: "flat", PriceCentsPerKWh: price, ServiceCentsPerKWh: svc}
+	tou := TariffSnapshot{
+		Mode: "tou", PriceCentsPerKWh: price, ServiceCentsPerKWh: svc,
+		Periods: []TariffPeriod{
+			{Name: "谷", Start: "00:00", End: "24:00", PriceCentsPerKWh: price, ServiceCentsPerKWh: svc},
+		},
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cum := int64(0)
+	for i := 0; i < 48; i++ {
+		cum += 999
+		at := base.Add(time.Duration(i) * 30 * time.Minute).Format(time.RFC3339)
+		_, _ = db.Exec(`INSERT INTO energy_snapshots(order_id,at,cumulative_wh) VALUES(1,?,?)`, at, cum)
+	}
+	flatBD, err := calcCharge(db, 1, cum, flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	touBD, err := calcCharge(db, 1, cum, tou)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flatBD.EnergyFeeCents != touBD.EnergyFeeCents || flatBD.ServiceFeeCents != touBD.ServiceFeeCents {
+		t.Fatalf("flat vs tou mismatch: flat %d/%d vs tou %d/%d",
+			flatBD.EnergyFeeCents, flatBD.ServiceFeeCents, touBD.EnergyFeeCents, touBD.ServiceFeeCents)
 	}
 }

@@ -174,6 +174,13 @@ CREATE TABLE IF NOT EXISTS orders (
   service_fee_cents INTEGER NOT NULL DEFAULT 0,
   tariff_detail TEXT NOT NULL DEFAULT '',
   trade_no TEXT NOT NULL DEFAULT '',
+  -- tariff_snapshot：建单瞬间冻结的费率快照（JSON）。
+  -- 结算时必须用这份快照，而不是读场站当前费率 ——
+  -- 否则充电期间改价会追溯影响进行中的订单（用户按 1.5 元/度启动、
+  -- 期间场站涨到 2.0 元/度，这笔已充的订单被按 2.0 元结算）。
+  -- 快照同时冻结分时时段表，运营中途调整尖峰平谷也不影响已开始的订单。
+  -- 老订单没有快照（空串），结算时回退到场站当前费率，保持向后兼容。
+  tariff_snapshot TEXT NOT NULL DEFAULT '',
   -- pre_auth_cents：本单启动时预扣冻结的金额（分）。
   pre_auth_cents INTEGER NOT NULL DEFAULT 0,
   -- pre_auth_released：预扣是否已冲销（结算或作废时置 1），保证不会重复解冻。
@@ -300,6 +307,10 @@ func OpenDB(cfg config.Config) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate columns: %w", err)
 	}
+	if err = migrateUserEmailUnique(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate user email unique: %w", err)
+	}
 	if err = seedSuperAdmin(db); err != nil {
 		db.Close()
 		return nil, err
@@ -327,6 +338,8 @@ func migrateColumns(db *sql.DB) error {
 		{"orders", "service_fee_cents", "INTEGER NOT NULL DEFAULT 0"},
 		{"orders", "tariff_detail", "TEXT NOT NULL DEFAULT ''"},
 		{"orders", "trade_no", "TEXT NOT NULL DEFAULT ''"},
+		// 建单时冻结的费率快照（电价/服务费/损耗率/分时时段表）
+		{"orders", "tariff_snapshot", "TEXT NOT NULL DEFAULT ''"},
 		{"reservations", "postpone_count", "INTEGER NOT NULL DEFAULT 0"},
 		// 余额预扣/冻结
 		{"wallets", "frozen_cents", "INTEGER NOT NULL DEFAULT 0"},
@@ -375,6 +388,57 @@ func migrateColumns(db *sql.DB) error {
 	// piles.secret 是历史遗留字段：云快充 V1.6 登录帧（0x01）不含设备密钥，
 	// 网关也不做 secret 比对，这个字段从来没有任何协议含义。直接删列。
 	if err := migrateDropPileSecret(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateUserEmailUnique 给 users.email 建唯一索引（部分唯一：只约束非空邮箱）。
+//
+// 为什么需要：
+//
+//  1. users.email 原本没有任何唯一约束，同一个邮箱可以被多个账号占用。
+//  2. 登录查询是 `WHERE phone=? OR email=?`，命中哪一行取决于 SQLite 的执行计划，
+//     邮箱重复时可能登录到**别人**的账号上 —— 这是直接的越权。
+//
+// 为什么用部分唯一索引（WHERE email <> ''）：
+// email 允许为空串（多数用户不填邮箱），普通 UNIQUE 会让第二个空邮箱用户
+// 直接建不上索引。SQLite 的部分索引只约束满足条件的行，正好匹配这个语义。
+//
+// 存量数据处理：若库里已有重复邮箱，先把「除最早注册者之外」的重复邮箱清空
+// （清空而不是删号：用户仍能用手机号登录，不至于把人踢出系统），
+// 再建索引。建索引前先做去重，避免 UNIQUE 约束失败导致启动失败。
+func migrateUserEmailUnique(db *sql.DB) error {
+	// 先检查是否已有重复邮箱。
+	dupRows, err := db.Query(`SELECT email, COUNT(*) FROM users
+		WHERE email<>'' GROUP BY email HAVING COUNT(*)>1`)
+	if err != nil {
+		return err
+	}
+	var dupEmails []string
+	for dupRows.Next() {
+		var e string
+		var n int
+		if err = dupRows.Scan(&e, &n); err == nil {
+			dupEmails = append(dupEmails, e)
+		}
+	}
+	dupRows.Close()
+	if err = dupRows.Err(); err != nil {
+		return err
+	}
+	for _, email := range dupEmails {
+		// 保留 id 最小的那个（最早注册者），其余的邮箱清空。
+		_, err = db.Exec(`UPDATE users SET email='' WHERE email=? AND id NOT IN (
+			SELECT MIN(id) FROM users WHERE email=?)`, email, email)
+		if err != nil {
+			return err
+		}
+		appLog.Printf("migrate: duplicate email %q cleared on non-original accounts", email)
+	}
+	// 部分唯一索引：只约束非空邮箱。
+	if _, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+		ON users(email) WHERE email<>''`); err != nil {
 		return err
 	}
 	return nil

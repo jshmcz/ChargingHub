@@ -20,6 +20,74 @@ type TariffPeriod struct {
 	ServiceCentsPerKWh int64
 }
 
+// TariffSnapshot 建单瞬间冻结的费率快照。
+//
+// 为什么需要快照：
+//
+// 结算时若从 stations 读当前电价/服务费/损耗率，充电期间改价就会追溯影响
+// 进行中的订单 —— 用户按 1.5 元/度启动，运营中途调到 2.0 元/度，
+// 这笔已经充完的订单被按 2.0 元结算，用户看到账单直接投诉。
+// 商业常识是「按下单时的价计费」，快照就是把这个约定落到代码里。
+//
+// 分时时段表同样要快照：运营中途调整尖/峰/平/谷的时段划分或价格，
+// 不应改变已经开始的订单的计费口径。
+type TariffSnapshot struct {
+	Mode               string          `json:"mode"`
+	PriceCentsPerKWh   int64           `json:"priceCentsPerKwh"`
+	ServiceCentsPerKWh int64           `json:"serviceCentsPerKwh"`
+	LossPercent        float64         `json:"lossPercent"`
+	Periods            []TariffPeriod  `json:"periods,omitempty"`
+}
+
+// loadStationTariff 读取场站当前的费率配置与分时时段表。
+func loadStationTariff(q querier, stationID int64) (TariffSnapshot, error) {
+	snap := TariffSnapshot{}
+	err := q.QueryRow(`SELECT tariff_mode,price_cents_per_kwh,service_fee_cents_per_kwh,loss_percent
+		FROM stations WHERE id=?`, stationID).
+		Scan(&snap.Mode, &snap.PriceCentsPerKWh, &snap.ServiceCentsPerKWh, &snap.LossPercent)
+	if err != nil {
+		return snap, err
+	}
+	if snap.Mode == "tou" {
+		periods, perr := loadPeriods(q, stationID)
+		if perr != nil {
+			return snap, perr
+		}
+		snap.Periods = periods
+	}
+	return snap, nil
+}
+
+// snapshotJSON 把费率快照序列化为 JSON；失败返回空串（表示「无快照」）。
+func snapshotJSON(snap TariffSnapshot) string {
+	if snap.Mode == "" {
+		return ""
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// parseSnapshot 解析订单上的费率快照。
+//
+// 老订单没有快照（空串），返回 ok=false，调用方回退到场站当前费率。
+func parseSnapshot(raw string) (TariffSnapshot, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return TariffSnapshot{}, false
+	}
+	var snap TariffSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		return TariffSnapshot{}, false
+	}
+	if snap.Mode == "" {
+		return TariffSnapshot{}, false
+	}
+	return snap, true
+}
+
 // ChargeBreakdown 结算明细。
 type ChargeBreakdown struct {
 	EnergyFeeCents  int64           `json:"energyFeeCents"`
@@ -91,9 +159,23 @@ func inPeriod(atMin int, p TariffPeriod) bool {
 	return false // start==end 视为空时段
 }
 
+// slotMinutes 是分时计费的对齐粒度（分钟）。
+//
+// 云快充 V1.6 的 0x0A 计费模型只有 48 个半小时段（00:00 起每 30 分钟一段），
+// 桩屏只能按 :00 / :30 切换费率。若平台按分钟精确匹配时段（配置成 08:15-12:15），
+// 平台在 08:15 切换、桩屏在 08:00 或 08:30 切换 —— 同一段时间两边显示不同电价，
+// 用户看到「桩屏 1.5 元、账单 2.0 元」的钱款争议。
+//
+// 因此平台侧统一把时刻向下取整到半小时槽再匹配时段，
+// 与桩端的 48 段映射严格同口径，保证「桩屏显示价 = 平台扣费价」。
+const slotMinutes = 30
+
 // periodAt 返回时间点匹配的时段；未命中返回 nil。多个重叠时段取第一个。
+//
+// 时刻会先向下取整到半小时槽（与桩端 48 段口径一致，见 slotMinutes）。
 func periodAt(at time.Time, periods []TariffPeriod) *TariffPeriod {
 	mins := at.Hour()*60 + at.Minute()
+	mins = mins / slotMinutes * slotMinutes
 	for i := range periods {
 		if inPeriod(mins, periods[i]) {
 			return &periods[i]
@@ -108,9 +190,16 @@ type Snapshot struct {
 	CumulativeWh int64
 }
 
+// querier 是 *sql.DB 与 *sql.Tx 都满足的查询接口。
+// 费率读取需要同时支持「事务内读」（建单冻结快照）与「事务外读」（查配置）。
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 // loadPeriods 读取场站启用的分时资费，按 start_time 排序。
-func loadPeriods(db *sql.DB, stationID int64) ([]TariffPeriod, error) {
-	rows, err := db.Query(`SELECT id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh
+func loadPeriods(q querier, stationID int64) ([]TariffPeriod, error) {
+	rows, err := q.Query(`SELECT id,period_name,start_time,end_time,price_cents_per_kwh,service_fee_cents_per_kwh
 		FROM station_tariffs WHERE station_id=? AND enabled=1 ORDER BY id`, stationID)
 	if err != nil {
 		return nil, err
@@ -164,10 +253,24 @@ func billedWh(meteredWh int64, lossPercent float64) int64 {
 }
 
 // calcCharge 计算一笔订单的费用。
-// mode: "flat" 用统一电价；"tou" 用分时资费+快照。
-// energyWh 为设备表计总电量，defPrice/defService 为场站默认电价与默认服务费（分/度）。
-// lossPercent 为场站损耗百分比，计费电量 = 表计电量 × (1 + 损耗%)。
-func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, defPrice, defService int64, lossPercent float64) (ChargeBreakdown, error) {
+//
+// snap 是建单瞬间冻结的费率快照（电价/服务费/损耗率/分时时段表）。
+// 结算必须用快照而不是场站当前费率，否则充电期间改价会追溯影响进行中的订单。
+//
+// energyWh 为设备表计总电量（0x3B 权威终值）。
+//
+// 取整口径（关键）：
+//
+//	早期实现是「每段各自整除」—— 每段都做一次 Wh*price/1000 的整数除法，
+//	每段最多丢 0.999 分，48 段累计可少收约 24 分/单，且与 flat 模式
+//	（总量×单价/1000 只整除一次）口径不一致。
+//	现在改为：各段累加「分子」（Wh×分/度），最后统一除以 1000；
+//	每段的展示金额用累计分子做差得到，因此各段之和恰好等于总额，一分不丢。
+func calcCharge(db *sql.DB, orderID, energyWh int64, snap TariffSnapshot) (ChargeBreakdown, error) {
+	mode := snap.Mode
+	defPrice := snap.PriceCentsPerKWh
+	defService := snap.ServiceCentsPerKWh
+	lossPercent := snap.LossPercent
 	bd := ChargeBreakdown{
 		Mode: mode, Segments: make([]ChargeSegment, 0),
 		MeteredEnergyWh: energyWh,
@@ -181,10 +284,7 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 		return bd, nil
 	}
 
-	periods, err := loadPeriods(db, stationID)
-	if err != nil {
-		return bd, err
-	}
+	periods := snap.Periods
 	snaps, err := loadSnapshots(db, orderID)
 	if err != nil {
 		return bd, err
@@ -198,7 +298,14 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 		return bd, nil
 	}
 
-	// 从第二条快照起，差值归入"上一条时间点"所属时段。
+	// 先算出各段的表计电量与适用价格，再统一做计费电量分配与取整。
+	type rawSeg struct {
+		delta       int64
+		price, svc  int64
+		name        string
+		from, to    string
+	}
+	raw := make([]rawSeg, 0, len(snaps))
 	base := snaps[0].CumulativeWh
 	for i := 1; i < len(snaps); i++ {
 		delta := snaps[i].CumulativeWh - snaps[i-1].CumulativeWh
@@ -210,30 +317,64 @@ func calcCharge(db *sql.DB, orderID, stationID, energyWh int64, mode string, def
 		if p != nil {
 			price, svc, name = p.PriceCentsPerKWh, p.ServiceCentsPerKWh, p.Name
 		}
-		billedDelta := billedWh(delta, lossPercent)
-		ef := billedDelta * price / 1000
-		sf := billedDelta * svc / 1000
-		bd.EnergyFeeCents += ef
-		bd.ServiceFeeCents += sf
-		bd.Segments = append(bd.Segments, ChargeSegment{
-			Period:   name,
-			From:     snaps[i-1].At.Format("01-02 15:04"),
-			To:       snaps[i].At.Format("01-02 15:04"),
-			EnergyWh: delta, BilledEnergyWh: billedDelta, EnergyFee: ef, ServiceFee: sf,
+		raw = append(raw, rawSeg{
+			delta: delta, price: price, svc: svc, name: name,
+			from: snaps[i-1].At.Format("01-02 15:04"), to: snaps[i].At.Format("01-02 15:04"),
 		})
 	}
 	// 若快照累计值与总电量不一致（如最后一段未上报），补差额到默认电价，确保不漏扣。
 	covered := snaps[len(snaps)-1].CumulativeWh - base
 	if energyWh > covered {
 		gap := energyWh - covered
-		billedGap := billedWh(gap, lossPercent)
-		ef := billedGap * defPrice / 1000
-		sf := billedGap * defService / 1000
-		bd.EnergyFeeCents += ef
-		bd.ServiceFeeCents += sf
+		raw = append(raw, rawSeg{
+			delta: gap, price: defPrice, svc: defService, name: "默认",
+			from: snaps[len(snaps)-1].At.Format("01-02 15:04"), to: "结算",
+		})
+	}
+	if len(raw) == 0 {
+		bd.EnergyFeeCents = bd.BilledEnergyWh * defPrice / 1000
+		bd.ServiceFeeCents = bd.BilledEnergyWh * defService / 1000
+		bd.Mode = "flat_fallback"
+		return bd, nil
+	}
+
+	// 计费电量分配：各段按「表计电量 × (1+损耗%)」四舍五入，
+	// 最后一段吸收余量，使各段之和恰好等于总计费电量 ——
+	// 这样 TOU 模式的总计费电量与 flat 模式完全一致。
+	billedDeltas := make([]int64, len(raw))
+	assigned := int64(0)
+	for i := range raw {
+		if i == len(raw)-1 {
+			break
+		}
+		billedDeltas[i] = billedWh(raw[i].delta, lossPercent)
+		assigned += billedDeltas[i]
+	}
+	last := len(raw) - 1
+	residual := bd.BilledEnergyWh - assigned
+	if residual < 0 {
+		residual = 0
+	}
+	billedDeltas[last] = residual
+
+	// 费用：累加分子后统一整除一次，各段展示金额用累计分子做差。
+	var energyNum, serviceNum int64
+	var energyCents, serviceCents int64
+	for i := range raw {
+		energyNum += billedDeltas[i] * raw[i].price
+		serviceNum += billedDeltas[i] * raw[i].svc
+		segEnergy := energyNum/1000 - energyCents
+		segService := serviceNum/1000 - serviceCents
+		energyCents = energyNum / 1000
+		serviceCents = serviceNum / 1000
+		bd.EnergyFeeCents += segEnergy
+		bd.ServiceFeeCents += segService
 		bd.Segments = append(bd.Segments, ChargeSegment{
-			Period: "默认", From: snaps[len(snaps)-1].At.Format("01-02 15:04"), To: "结算",
-			EnergyWh: gap, BilledEnergyWh: billedGap, EnergyFee: ef, ServiceFee: sf,
+			Period:   raw[i].name,
+			From:     raw[i].from,
+			To:       raw[i].to,
+			EnergyWh: raw[i].delta, BilledEnergyWh: billedDeltas[i],
+			EnergyFee: segEnergy, ServiceFee: segService,
 		})
 	}
 	return bd, nil

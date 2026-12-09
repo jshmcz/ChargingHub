@@ -108,16 +108,29 @@ func preAuthAmount(station Station) int64 {
 }
 
 // freezeAndCreateOrder 在**同一个事务**内完成三件事：
-// 冻结预扣金额 → 建订单 → 把预扣额记到订单上。
+// 冻结预扣金额 → 建订单（并冻结费率快照）→ 把预扣额记到订单上。
 //
 // 必须同事务：冻结成功但订单没建成，会留下一笔永远解冻不掉的冻结额，
 // 用户的钱被「吃掉」，且没有任何订单可以追溯。
+//
+// 费率快照也在此冻结：订单一旦建立，计费口径就固定为「按下单时的价」，
+// 运营之后改价不影响这单。
 func (a *App) freezeAndCreateOrder(tenantID, stationID, gunID, tuID, reservationID, preAuth int64) (int64, error) {
 	tx, err := a.DB.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// 快照要在事务内读，避免与并发改价之间出现「读到一半的费率」。
+	// 场站行可能已被删除（理论上不会），此时快照留空，结算时回退到当前费率。
+	snapRaw := ""
+	snap, terr := loadStationTariff(tx, stationID)
+	if terr == nil {
+		snapRaw = snapshotJSON(snap)
+	} else if terr != sql.ErrNoRows {
+		return 0, terr
+	}
 
 	if preAuth > 0 {
 		var walletID int64
@@ -129,8 +142,8 @@ func (a *App) freezeAndCreateOrder(tenantID, stationID, gunID, tuID, reservation
 			return 0, err
 		}
 	}
-	res, err := tx.Exec(`INSERT INTO orders(tenant_id,station_id,gun_id,tenant_user_id,reservation_id,status,start_at,pre_auth_cents,created_at)
-		VALUES(?,?,?,?,?,'charging',?,?,?)`, tenantID, stationID, gunID, tuID, reservationID, now(), preAuth, now())
+	res, err := tx.Exec(`INSERT INTO orders(tenant_id,station_id,gun_id,tenant_user_id,reservation_id,status,start_at,pre_auth_cents,tariff_snapshot,created_at)
+		VALUES(?,?,?,?,?,'charging',?,?,?,?)`, tenantID, stationID, gunID, tuID, reservationID, now(), preAuth, snapRaw, now())
 	if err != nil {
 		return 0, err
 	}
