@@ -1,7 +1,7 @@
 # ChargingHub API 契约（v1）
 
 基础路径 `/api`。除登录外所有请求带 `Authorization: Bearer <token>`。
-金额一律用**分**（整数），时间用 ISO 8601 字符串（本地时区 Asia/Shanghai）。
+金额一律用**分**（整数），时间用 ISO 8601 字符串（**UTC**，格式 `2006-01-02T15:04:05Z`；报表的「今天/本月」按 `Asia/Shanghai` 切分自然日）。
 
 响应统一格式：
 
@@ -16,8 +16,8 @@
 | role | 说明 |
 | --- | --- |
 | `super` | 平台超管，管理租户 |
-| `tenant_admin` | 租户管理员，全量业务权限（含预约管理、充值/退款、SMTP） |
-| `operator` | 已并入 `tenant_admin`，不再新建；历史账号按租户管理员对待 |
+| `tenant_admin` | 租户管理员，全量业务权限（含预约管理、充值/退款、SMTP、场站/桩/枪维护、订单手动结算、下发设备指令、维护本租户用户） |
+| `operator` | 运营人员。可看数据、管本租户场站/桩/枪、手动结算、下发设备指令、维护本租户用户；**不可**充值/退款、改 SMTP、管租户、看审计日志、改平台配置 |
 | `user` | 充电用户，只能看自己的数据 |
 
 ## 认证
@@ -68,26 +68,84 @@
 
 - `GET /api/stations?keyword=`；keyword 按场站名称、地址、地区、所属租户名模糊过滤（权限范围不变）。
 - `GET|POST /api/stations`；POST body：
-  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",preAuthCents:0,maxOverdraftCents:0,periods:[]}`
+  `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",preAuthCents:0,maxOverdraftCents:0,contactPhone:"",businessHours:"",lng:0,lat:0,freeMinutes:0,minFeeCents:0,maxFeeCents:0,periods:[]}`
   - `preAuthCents`：**启动预扣（冻结）金额**，单位分，默认 0（不预扣）。启动充电时从用户钱包冻结这笔钱，可用余额随之下降；结算时按实际消费冲销、多余部分解冻。设为 0 表示保持旧行为（不做预扣）。
   - `maxOverdraftCents`：**本场站允许的最大透支额度**，单位分，默认 0 表示沿用系统默认（20000 分 = 200 元）。优先级：钱包自定义额度 > 场站配置 > 系统默认。
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
   - 资费：`tariffMode` 为 `flat`（单一电价）或 `tou`（分时电价）；`priceCentsPerKwh` 为电费单价、`serviceFeeCentsPerKwh` 为服务费单价，单位均为**分/度**整数。
   - 损耗：`lossPercent` 为百分比（0–100，可一位小数，默认 0）。**计费电量 = 表计电量 × (1 + lossPercent/100)**，四舍五入到 Wh；电费与服务费均按计费电量计算。
   - `tou` 模式必须传 `periods`：`[{name:"峰",start:"08:00",end:"22:00",priceCentsPerKwh:150,serviceCentsPerKwh:50}]`。所有时段合起来必须严格覆盖全天 24 小时，无缝隙、无重叠，否则返回 400。`start==end` 视为空时段；结束时间允许 `24:00` 表示当天结束，`XX:59` 结束视为覆盖到该分钟结束（与下一段 `XX+1:00` 衔接）。
+  - **场站展示信息**：`contactPhone`（联系电话）、`businessHours`（营业时间，如 `08:00-22:00`，留空为全天开放）、`lng`/`lat`（WGS84 坐标，两者同时为 0 表示未配置；用于地图定位与按距离排序）。
+  - **计费规则**：`freeMinutes`（免单时长，分钟，0–1440）、`minFeeCents`（起步价，分）、`maxFeeCents`（封顶价，分，0 = 不封顶）。
+    三项**只作用于电费**（服务费按度收取的固定项不参与），并随费率一起在建单瞬间冻结 —— 充电期间修改不影响已开始订单。
+    生效顺序固定为「免单折减 → 起步价抬底 → 封顶封顶」。
+    免单规则：订单计费时长 ≤ `freeMinutes` 时电费全免；否则按**可计费时长占比**折减电费（`电费 × (总时长 - 免单时长) / 总时长`，向下取整到分）。
+    整单免单时不再套用起步价（免单时长形同虚设）。`minFeeCents` 不得大于 `maxFeeCents`（服务端归一化时自动纠正）。
 - `PUT /api/stations/{id}`（同上字段）
 - `GET /api/stations/{id}/tariffs` → `{tariffMode,priceCentsPerKwh,serviceFeeCentsPerKwh,lossPercent,periods:[{id,name,start,end,priceCentsPerKwh,serviceCentsPerKwh}]}`；分时模式额外返回 `currentPriceCentsPerKwh`、`currentServiceFeeCentsPerKwh`、`currentPeriodName`（按北京时间匹配当前时段）。用于编辑回填及用户查看分时价格。
 - `GET /api/piles?keyword=`；keyword 按桩编号、所属场站名、所属租户名模糊过滤。
   - 返回字段中 `status` 是**设备连通状态**（`pending` 未接入 / `online` 心跳正常 / `offline` 心跳超时），由设备心跳自动维护，运营侧不可手工设置；`enabled` 是**运营启用开关**（布尔），两者互相独立。
-- `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
+  - `maintenanceStatus` 是**人工标记**的运维状态（`normal` 正常 / `fault` 故障 / `maintenance` 检修中），
+    与 `status` 完全解耦；`maintenanceText` 是其中文说明。
+  - `ratedPowerKw` 是额定功率（kW），0 表示未登记。
+  - 另有 `firmwareVersion`、`health`（0~100 健康度）、`faultCount`、`faultNote` 等设备侧信息。
+- `POST /api/piles`；POST body `{stationId,gunCount,notifyEnabled?,ratedPowerKw?,maintenanceStatus?}` → 服务端自动生成桩和枪，**不接受 deviceNo**。列表返回 `notifyEnabled`（桩级邮件通知开关）、`deviceNo`（桩编号）、`stationName`、`gunCount`。
   - 桩编号 14 位 = 场站 `areaCode`(6) + 全局流水(8，补 0)，对应云快充 V1.6 登录帧的 7 字节 BCD；枪编号 16 位 = 桩编号 + 枪序号(2，每桩从 01 起)。
   - 每把枪生成唯一 `qr_token`。返回 `{id,deviceNo,gunCount,gunCodes[],qrTokens[]}`。
     **桩没有密钥字段**：云快充 V1.6 登录帧（0x01）只含桩编号与 CRC，历史遗留的 `secret` 列已从数据库删除，接口也不再返回。
-- `PUT /api/piles/{id}` body `{enabled?,notifyEnabled?}` → 改启用开关或邮件通知开关。
+- `PUT /api/piles/{id}` body `{enabled?,notifyEnabled?,maintenanceStatus?,ratedPowerKw?}` → 改启用开关、邮件通知开关、运维状态或额定功率。
   - `enabled=false` 表示**停用该桩**：不再接受新的充电启动（扫码启动、预约、预约到点自动启动都会被拒），但设备仍可连接并上报心跳，`status` 不受影响。停用不会中断进行中的订单。
+  - `maintenanceStatus` 表达的是「这台桩现在不能用」：故障/检修中的桩同样拒绝新的充电启动与新预约，
+    但与「停用」不同，它描述的是**现场状况**而不是运营决定。
   - 兼容旧客户端：仍接受 `status` 字段，`active`/`disabled` 会被翻译成 `enabled`；传 `pending`/`online`/`offline` 会被忽略（设备态只能由心跳维护）；其它取值返回 400。
-- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`、`pileEnabled`（所属桩是否启用）
+- `GET /api/guns?stationId=` → 枪列表含 `gunCode`(16位)、`qrToken`、`pileEnabled`（所属桩是否启用）、`deviceStatus`（桩端上报的原始枪状态字节）、`faultCode`（桩端硬件故障码，0x00 表示无故障）、`lastReportAt`（最近一次遥测上报时间）
+  - 同时带出所属桩的 `maintenanceStatus` / `ratedPowerKw` / `health` / `firmwareVersion` —— 用户端据此把故障桩标出来并禁用启动按钮。
 - `GET /api/guns/{id}/qrcode` → 该枪二维码 PNG（内容 = 全局域名 + `/m/#/charge?token=<qrToken>`，单个下载；需先配域名）
+
+删除与批量导入：
+
+- `DELETE /api/stations/{id}` → 删除场站。场站下仍有桩 / 枪 / 订单时返回 409。
+- `DELETE /api/piles/{id}` → 删除桩。仍有充电订单或未结算订单时返回 409（历史订单要能追溯到桩编号）。
+- `DELETE /api/guns/{id}` → 删除枪。该枪仍有充电订单或未结算订单时返回 409。
+- `POST /api/piles/import` body `{stationId, text}` → 批量导入桩。
+  - `text` 是纯文本：每行一条，用逗号 / 中文逗号 / 空格 / 制表符分隔 `桩编号,枪数[,额定功率kW]`；
+    桩编号可留空由平台自动生成，枪数留空默认 1；以 `#` 开头的行是注释。
+    例：`32068400000001,2,120` 表示指定桩编号 + 2 把枪 + 120kW。
+    - **桩编号是 14 位纯数字**，因此「长度 ≥10 的纯数字字段」按桩编号识别，
+      之后的数字依次是枪数、额定功率 —— 否则 `32068400000001,2` 会被误解析成「枪数 32068400000001」。
+  - 单次最多 200 根。返回 `{created:[{index,deviceNo,gunCount,gunCodes[],ratedPowerKw,maintenanceStatus}], failed:[{index,reason}]}`。
+  - 也兼容结构化写法 `{stationId, items:[{stationId?,gunCount,deviceNo?,ratedPowerKw?,maintenanceStatus?}]}`（PC 端使用）。
+- `PUT /api/piles/{id}` body `{enabled?, notifyEnabled?, maintenanceStatus?, ratedPowerKw?}` → 修改桩。
+  - `enabled`：运营启用开关（0/1），与设备在线状态解耦。
+  - `maintenanceStatus`：**人工标记**的运维状态，`normal`（正常）/ `fault`（故障）/ `maintenance`（检修中）。
+    标记为故障/检修的桩拒绝新的充电启动与新预约，但不影响正在充电的订单，也不影响它继续上报心跳。
+    取值非法直接 400（不静默忽略 —— 静默忽略会让运营以为标记成功了）。
+  - `ratedPowerKw`：额定功率（kW），0 表示未登记，取值范围 0~1000。
+  - `status`（设备连通状态）运营侧**不可直接写入**，只接受历史客户端的运营态取值并映射成 `enabled`。
+- `POST /api/orders/{id}/refund` body `{amountCents, reason?}` → **订单级部分退单**。
+  - 按**预留待扣额度**折算可退金额：未确认终值的订单按 `pre_auth_cents` 保守估，已确认终值的按实际计费电量精确算。
+  - 退款走与钱包退款同一条流水通道（append-only），并冲销对应预扣。
+
+告警、站内信、设备指令、审计日志：
+
+- `GET /api/alerts?status=&level=` → 告警列表（`status`：`open` 未处理 / `acked` 已确认；`level`：`info`/`warning`/`error`）。
+  - 字段：`id`、`tenantId`、`level`、`category`（`pile_offline` 桩离线 / `settle_overdraft` 结算透支超限）、`title`、`detail`、`deviceNo`、`status`、`createdAt`、`ackedAt`、`ackedBy`。
+  - **去重**：同一 `(category, device_no)` 在 30 分钟窗口内只保留一条未处理告警，避免每 10 秒一轮的调度把告警刷屏。
+- `POST /api/alerts/{id}/ack` → 确认告警（标记为已处理）。
+- `GET /api/messages?unread=1` → 站内信列表。返回 `{items:[{id,tenantId,userId,title,body,readAt,createdAt,name,phone,read}], unread}`。
+  - `user` 角色只看自己的；管理员看本租户全部；超管看全部。
+  - `unread` 是**全量未读数**（不受分页影响）—— 导航栏红点直接用它。
+- `GET /api/messages/unread-count` → 只返回 `{unread}`，供红点轮询（不拉消息正文）。
+- `POST /api/messages/read` body `{ids?:[]}` → 标记已读；不传 `ids` 表示全部标记已读。
+  - 站内信与邮件通知（`notifications`）是**两条独立通道**：邮件依赖 SMTP 配置，没配 SMTP 的租户等于没有通知，站内信永远可用。
+- `GET /api/device-commands?deviceNo=` → 设备指令记录（`command`、`payload`、`status`（`pending`/`sent`/`acked`/`failed`/`expired`）、`createdAt`、`ackedAt`、`expiresAt`）。
+- `POST /api/piles/{id}/command` body `{command:"REBOOT"|"PARAM"}` → 向桩下发远程指令。
+  - `REBOOT` = 远程重启（协议 0x92）；`PARAM` = 下发计费模型（协议 0x58）。
+  - 桩离线时指令排队，**10 分钟内有效**，过期不会执行。
+  - 返回 `{deviceNo, command, delivered, message}`。
+- `GET /api/audit-logs?action=` → 审计日志（仅 `super` / `tenant_admin`）。
+  - 字段：`id`、`tenantId`、`operatorId`、`operatorRole`、`action`、`target`、`detail`、`ip`、`ua`、`createdAt`。
+  - 审计表**只增不改**，保留 180 天，超期由调度器每日清理一次。
 
 钱包（现金流水，`operator` 无退款/SMTP 权限）：
 
@@ -147,7 +205,19 @@
 - `GET /api/reports/reconciliation/export?from=&to=` → 资金对账 CSV（附件下载）
 
 CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、字段按 RFC 4180 转义；
-以 `=` `+` `-` `@` 开头的字段会被加 `'` 前缀，防止 Excel 把内容当公式执行。
+以 `=` `+` `-` `@` 开头的字段会被加 `'` 前缀，防止 Excel 把内容当公式执行
+（**判定前会先去掉前导空白**，否则 `" =cmd|...` 这类带空格的载荷能绕过，Excel 打开时照样当公式执行）。
+
+导出内容上的三个关键约定：
+
+- **时间是本地时间**（`2026-01-01 11:37:08`）。库里统一存 UTC，直接导出会让运营看到 03:37 而非 11:37，
+  导出件就此失去对账价值。
+- 订单 CSV 含 **桩端金额**（0x3B 上报）与**与桩端差额**两列 —— 这正是「桩屏金额与平台账单对不上」的对账依据。
+  桩端从未上报终值时差额列为空，不做假差额。
+- 流水 CSV 含 **租户ID** 列 —— 超管导出的是全租户流水，没有租户列就没法按租户拆账。
+
+单次导出有行数上限（20 万行，不含表头），超出部分丢弃并在服务端日志留痕；
+对账应按时间段分段导出，而不是一次性拉全量。
 
 ## 业务规则（服务端强制）
 
@@ -157,6 +227,8 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
 4. **启动**：**可用余额** ≥ 场站 `startThresholdCents`（默认 50 元）+ 场站 `preAuthCents`（启动预扣，默认 0）。
    - 可用余额 = 账面余额 - 预扣冻结额。预扣在启动时与建订单同事务完成；结算时同一事务内冲销。
    - 充电桩必须在线才能启动；离线桩返回 409（启机指令会等桩恢复联网后补发，可能在用户已离开的车位上凭空开充）。
+   - 桩被**人工标记**为故障/检修（`maintenanceStatus`）时同样返回 409 —— 设备在线不代表桩能用，
+     让用户在坏桩上扫码只会得到一笔必然要退款的订单。预约与预约到点自动启动同样受这条约束。
 5. **跨租户同手机号**：用户主档按手机号全局唯一，可在多个租户各有一份关联和独立钱包；其他租户首次关联该手机号时须完整输入手机号二次确认。
 6. **编号**：桩号 = 6 位区划码 + 8 位流水 = 14 位；枪号 = 桩号 + 2 位枪序号 = 16 位；设备通信与展示统一用 16 位枪号。
 7. **二维码**：内容 = 全局域名 + `/m/#/charge?token=<随机令牌>`；扫码定位按令牌查库；域名由超管前置配置，改域名后旧码失效。
@@ -200,6 +272,17 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
     - 此前强度校验只在改密/重置两条路径生效，创建路径完全绕过 —— 结果是「新建的账号」用运营随手敲的弱口令，「改过的账号」才是强口令，安全性取决于用户走哪条路。
     - `ADMIN_INITIAL_PASSWORD` 不合规时**程序直接拒绝启动**并说明原因（留空该环境变量则自动生成一次性随机口令）。
     - 纯数字（`12345678`）与纯字母（`abcdefgh`）这类长度达标但仍在字典爆破表里的口令同样被拒。
+25. **外键约束**：核心父子关系（`tenant_users → tenants/users`、`wallets → tenant_users`、`wallet_ledgers → wallets`、
+    `stations → tenants`、`station_tariffs → stations`、`piles → tenants/stations`、`guns → tenants/piles`、
+    `reservations/orders → tenants/stations/guns/tenant_users`、`energy_snapshots/order_anomalies → orders`、
+    `messages → users`）在表定义里声明 `REFERENCES`，由数据库层直接拦住「枪挂在不存在的桩上」这类脏数据。
+    - 历史库升级时（schema 版本 v5）自动重建相关表补上约束，**重建会显式恢复命名索引与触发器**。
+    - **若库里存在孤儿数据，则跳过该表的外键重建并只记日志告警**：SQLite 在 UPDATE 一行时同样校验外键，
+      强行加约束会让那些历史孤儿行一改就报 FOREIGN KEY 失败，反而把系统搞坏。
+      清理孤儿数据后重启，约束会自动补齐。
+    - 明确**不加**外键的列：`notifications.gun_id`、`audit_logs/alerts/messages.tenant_id`（0 表示「不指向具体某行」）、
+      `orders.reservation_id`（0 表示非预约发起）、`wallet_ledgers.operator_id`（0 表示系统操作）、
+      `sessions.tenant_id/tenant_user_id`（平台超管为 0）。
 
 ## 设备侧（非 HTTP）
 
