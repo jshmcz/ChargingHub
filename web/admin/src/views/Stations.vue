@@ -356,6 +356,10 @@ function validateTariffCoverage(): boolean {
     if (start >= 1440) { tariffError.value = '时段开始时间不能为 24:00'; return false }
     // 结束为 XX:59 时视为覆盖到该分钟结束（+1 分钟），兼容 06:59/07:00 这种相邻写法
     const end = endRaw >= 0 && endRaw % 60 === 59 ? endRaw + 1 : endRaw
+    // 半小时对齐：协议 0x0A 只有 48 个半小时段，桩屏按 :00/:30 切换费率。
+    // 平台侧同样按半小时槽匹配，边界不对齐会出现「桩屏价 ≠ 扣费价」的争议。
+    if (start % 30 !== 0) { tariffError.value = `时段 ${p.start} 的开始时间必须对齐到半小时（:00 或 :30）`; return false }
+    if (end % 30 !== 0) { tariffError.value = `时段 ${p.end} 的结束时间必须对齐到半小时（:00 或 :30）`; return false }
     if (p.priceYuan <= 0) { tariffError.value = '每个时段的电价必须大于 0'; return false }
     let e = end
     if (e <= start) e += 1440
