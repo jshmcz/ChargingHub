@@ -489,6 +489,11 @@ func TestTransactionOnSettledOrderIsIdempotent(t *testing.T) {
 	}{
 		{"电量一致", 12345, 123450, 0},
 		{"电量不一致", 10000, 123450, 1},
+		// 回归：桩端补送的终值低于平台账面（表计回退/口径差异）。
+		// 早期实现把 plausibleEnergy 放在 settled 幂等分支之前，
+		// 电量倒退会被判为不可信 → ack(0x01) → 桩端账单永久滞留。
+		// 已结算订单的补送只做对账，必须一律 ack(0x00) 让桩清账。
+		{"补送电量低于账面", 10000, 50000, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

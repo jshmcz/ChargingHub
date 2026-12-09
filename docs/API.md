@@ -70,7 +70,7 @@
 - `GET|POST /api/stations`；POST body：
   `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",preAuthCents:0,maxOverdraftCents:0,contactPhone:"",businessHours:"",lng:0,lat:0,freeMinutes:0,minFeeCents:0,maxFeeCents:0,periods:[]}`
   - `preAuthCents`：**启动预扣（冻结）金额**，单位分，默认 0（不预扣）。启动充电时从用户钱包冻结这笔钱，可用余额随之下降；结算时按实际消费冲销、多余部分解冻。设为 0 表示保持旧行为（不做预扣）。
-  - `maxOverdraftCents`：**本场站允许的最大透支额度**，单位分，默认 0 表示沿用系统默认（20000 分 = 200 元）。优先级：钱包自定义额度 > 场站配置 > 系统默认。
+  - `maxOverdraftCents`：**本场站允许的最大透支额度**，单位分，默认 0 表示沿用系统默认（20000 分 = 200 元）。优先级：钱包自定义额度 > 场站配置 > 系统默认。**注意**：该额度目前只作配置留存，**结算不再据此挂起订单**——账单已确定即自动结算、允许写负余额，欠款由后续充值冲抵；启动门槛与断电阈值照旧拦截余额不足的用户。
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
   - 资费：`tariffMode` 为 `flat`（单一电价）或 `tou`（分时电价）；`priceCentsPerKwh` 为电费单价、`serviceFeeCentsPerKwh` 为服务费单价，单位均为**分/度**整数。
   - 损耗：`lossPercent` 为百分比（0–100，可一位小数，默认 0）。**计费电量 = 表计电量 × (1 + lossPercent/100)**，四舍五入到 Wh；电费与服务费均按计费电量计算。
@@ -129,7 +129,7 @@
 告警、站内信、设备指令、审计日志：
 
 - `GET /api/alerts?status=&level=` → 告警列表（`status`：`open` 未处理 / `acked` 已确认；`level`：`info`/`warning`/`error`）。
-  - 字段：`id`、`tenantId`、`level`、`category`（`pile_offline` 桩离线 / `settle_overdraft` 结算透支超限）、`title`、`detail`、`deviceNo`、`status`、`createdAt`、`ackedAt`、`ackedBy`。
+  - 字段：`id`、`tenantId`、`level`、`category`（`pile_offline` 桩离线；`settle_overdraft` 结算透支超限为**历史类型**，存量数据保留，结算现已允许负余额故不再新增此类告警）、`title`、`detail`、`deviceNo`、`status`、`createdAt`、`ackedAt`、`ackedBy`。
   - **去重**：同一 `(category, device_no)` 在 30 分钟窗口内只保留一条未处理告警，避免每 10 秒一轮的调度把告警刷屏。
 - `POST /api/alerts/{id}/ack` → 确认告警（标记为已处理）。
 - `GET /api/messages?unread=1` → 站内信列表。返回 `{items:[{id,tenantId,userId,title,body,readAt,createdAt,name,phone,read}], unread}`。
@@ -246,7 +246,8 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
     - 桩端 0x3B 交易记录到达（`energy_final=1`）→ 调度器立即按桩端权威电量结算，用户的钱当场扣、预扣当场冲销。
     - 用户手动停止后 0x3B 未到 → 等待窗口（`CHARGE_STALE_MINUTES`，默认 30 分钟）内等桩端补报；超时仍未到达则按最后一次遥测电量结算（宁可少收，也不能让订单永远挂着）。
     - 掉线看门狗收口的订单立即结算。
-    - 结算失败（如透支超限）时订单留在待结算，按指数退避重试（2/4/8/16/32 分钟，封顶 30 分钟），避免每 10 秒刷屏。
+    - **结算允许负余额**：账单确定即落账，即使扣完会透支也不再挂起等人工，欠款由用户后续充值自动冲抵。启动门槛与断电阈值照旧在充电前/中拦截余额不足的用户，负余额用户无法开新单。
+    - 其他结算失败（如并发冲突）时订单留在待结算，按指数退避重试（2/4/8/16/32 分钟，封顶 30 分钟），避免每 10 秒刷屏。
     - 早期实现只对「超过 `settlementTimeoutHours`（默认 24h）」的待结算订单结算，导致用户刚充完电钱不扣、预扣冻结额长期占用可用余额、且「存在未闭合订单」把退款一并挡住 —— 用户被卡住一整天。
 11. **通知**：SMTP 租户级配置，异步发送，事件包括预约提醒、启动成功/失败、充电完成、余额预警、充值/退款到账。
 12. **充电资费**：结算金额 = 电费 + 服务费。场站可配置损耗率 `lossPercent`，**计费电量 = 表计电量 × (1 + 损耗率)**（四舍五入到 Wh），电费和服务费均按计费电量计算。单一模式按场站统一单价计费；分时模式按设备上报的累计电量快照差值归入对应时段分别计价，各时段电费/服务费独立配置且必须覆盖全天 24 小时。

@@ -658,16 +658,14 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		return
 	}
 	energyWh := int64(leUint32(b[txTotalEnergy:txTotalEnergy+4]) / 10) // 表计总电量；损耗由平台统一计算
-	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
-		g.log.Printf("transaction rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
-		ack(0x01)
-		return
-	}
-	at := nowStr()
 
 	// 已结算订单的重复/补送报文：按幂等处理。
-	// 协议规定 0x40 结果 0x01 也会终止桩端重传，所以这里无论如何都要回 0x00
-	// 让桩端释放本地账单；电量与账面不一致的，落异常表等待人工对账。
+	// 必须在 plausibleEnergy 之前判断！
+	// 桩端恢复联网后补送的离线账单，终值可能低于平台账面（表计回退、口径差异、
+	// 或平台此前按最后遥测超时结算的值偏高）。这类报文若先落到电量合理性校验，
+	// 会被「电量单调不减」判为不可信 → ack(0x01) → 桩端认为账单未被受理而永久滞留，
+	// 反复重传。已结算订单的资金已落定、不会再改账，补送只用于人工对账，
+	// 所以无论电量是否一致都必须回 0x00 让桩端释放本地账单；不一致的落异常表。
 	if order.Status == "settled" {
 		if order.EnergyWh == energyWh {
 			g.log.Printf("transaction duplicate: order=%d already settled with same energy=%dWh", order.ID, energyWh)
@@ -679,6 +677,14 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 		ack(0x00)
 		return
 	}
+
+	// 未在结算的订单才做电量合理性校验：挡住伪造/暴涨的电量写入账面。
+	if !plausibleEnergy(order.EnergyWh, energyWh, order.StartAt) {
+		g.log.Printf("transaction rejected: implausible energy order=%d prev=%d new=%d", order.ID, order.EnergyWh, energyWh)
+		ack(0x01)
+		return
+	}
+	at := nowStr()
 
 	// 落库与回执必须原子：更新订单电量、写入电量快照，两条写同事务提交，
 	// 提交成功后才回 0x40「上传成功」。早期实现两条 Exec 各自自动提交、

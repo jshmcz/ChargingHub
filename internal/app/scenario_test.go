@@ -760,7 +760,8 @@ func TestScenarioChargeConcurrentPreAuth(t *testing.T) {
 	e.assertAllInvariants("并发预扣")
 }
 
-// TestScenarioOverdraftLimit 场景：结算透支超限 → 订单留在待结算、余额不被扣穿。
+// TestScenarioOverdraftLimit 场景：结算允许写负余额 → 订单自动结算完成。
+// 启动门槛（可用余额 ≥ 启动金额 + 预扣）与断电阈值照旧生效，只有「结算」放开透支。
 func TestScenarioOverdraftLimit(t *testing.T) {
 	e := newScenarioEnv(t)
 	defer e.db.Close()
@@ -786,24 +787,31 @@ func TestScenarioOverdraftLimit(t *testing.T) {
 	}
 	e.assertAllInvariants("额度内透支")
 
-	// 超出透支上限 → 结算应失败，订单留在 pending_settle，余额不被扣穿
+	// 远超旧透支上限（200 元）→ 结算仍应成功，写深度负余额、订单自动结算完成。
+	// 这是业务决策：结算允许负余额，不再挂起等人工。启动门槛与断电阈值不受影响。
 	e.seedBalance(100)
-	_, _ = e.db.Exec(`UPDATE orders SET status='charging',settle_at='',amount_cents=0 WHERE id=?`, orderID)
+	_, _ = e.db.Exec(`UPDATE orders SET status='charging',settle_at='',amount_cents=0,realtime_paid_cents=0 WHERE id=?`, orderID)
 	_, _ = e.db.Exec(`DELETE FROM wallet_ledgers WHERE kind='consume'`)
 	_, _ = e.db.Exec(`UPDATE orders SET energy_wh=1000000 WHERE id=?`, orderID) // 1000 度 → 100000 分
 	_, _ = e.db.Exec(`UPDATE orders SET status='pending_settle',end_at=? WHERE id=?`,
 		clock.NowString(), orderID)
-	err := e.app.settleOrder(orderID)
-	if err == nil {
-		t.Fatalf("超透支上限应结算失败")
+	if err := e.app.settleOrder(orderID); err != nil {
+		t.Fatalf("透支超限应自动结算成功: %v", err)
 	}
-	if e.wallet().Balance != 100 {
-		t.Fatalf("结算失败却改了余额=%d", e.wallet().Balance)
+	if want := 100 - 120000; e.wallet().Balance != int64(want) {
+		t.Fatalf("透支结算后余额=%d want %d", e.wallet().Balance, want)
 	}
-	if e.orderStatus(orderID) != "pending_settle" {
-		t.Fatalf("结算失败后订单状态=%q want pending_settle", e.orderStatus(orderID))
+	if e.orderStatus(orderID) != "settled" {
+		t.Fatalf("透支结算后订单状态=%q want settled", e.orderStatus(orderID))
 	}
-	e.assertAllInvariants("超透支上限")
+	e.assertAllInvariants("透支超限自动结算")
+
+	// 启动门槛不受影响：余额为负时不得启动新订单。
+	code, d := e.startCharge(e.gunID2)
+	if code != http.StatusConflict {
+		t.Fatalf("负余额启动应被拒 status=%d body=%v", code, d)
+	}
+	e.assertAllInvariants("负余额禁止启动")
 }
 
 // TestScenarioReservationAutoStart 场景：预约到点自动启动 → 预扣 → 订单 → 枪占用。

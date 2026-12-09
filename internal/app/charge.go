@@ -551,9 +551,10 @@ func (a *App) manualSettle(w http.ResponseWriter, r *http.Request) {
 // settleOrder 结算一笔订单：按分时快照计算电费与服务费，从钱包扣款并记账。
 //
 // 资金安全要点：
-//  1. 扣款后余额不得低于负上限（settleOverdraftLimitCents）。
-//     充值/退款路径都要求 after >= 0，唯独结算允许把余额扣成深度负数，
-//     一旦被伪造大电量利用，用户余额变负后连正常退款都会被拒，资金被套牢。
+//  1. 结算允许把余额扣成负数（业务决策：透支超限不再挂起等人工，自动结算）。
+//     启动门槛（可用余额 ≥ 启动金额 + 预扣）与断电阈值仍在充电前/中生效，
+//     这里放开的是「结算」这一环：账单已确定，欠款记账、后续充值自动冲抵。
+//     充值/用户主动退款路径仍要求 after >= 0，不受影响。
 //  2. 余额变更与流水写入必须在同一事务内，否则中途崩溃会出现「账实不符」。
 //  3. 幂等：同一订单只能产生一笔消费流水（biz_no 唯一）。
 //  4. 实时扣减对账：充电过程中钱包已按电量实时扣过钱（orders.realtime_paid_cents），
@@ -621,25 +622,12 @@ func (a *App) settleOrder(orderID int64) error {
 	}
 	wid := wb.WalletID
 	balance := wb.Balance
-	// 透支上限优先级：钱包自定义额度 > 场站配置 > 全局默认。
-	limit := wb.overdraftLimit(stationOverdraft)
+	// 结算允许写负余额：不再因透支超限挂起订单等人工。
+	// 启动门槛与断电阈值照旧在充电前/中拦截，这里只让「已确定账单」落到账上，
+	// 欠款形成负余额，用户后续充值会先冲抵欠款（余额从负数往上加）。
+	// stationOverdraft / wb.overdraftLimit 仍保留字段以兼容存量配置，但结算不再据此拒绝。
+	_ = stationOverdraft
 	after := balance - delta
-	if after < -limit {
-		// 透支超限：不写负余额，订单保持待结算等人工处理或余额充值后重试。
-		//
-		// 这里记录下次可重试时间：调度器每 10 秒跑一轮，若不设退避，
-		// 这笔订单会每 10 秒刷一次错误日志，淹没真正的告警。
-		a.markSettleRetry(orderID)
-		a.logf("settle order %d skipped: overdraft %d cents exceeds limit %d (balance=%d amount=%d delta=%d)",
-			orderID, -after, limit, balance, amount, delta)
-		// 透支超限意味着这笔钱收不回来、用户的钱被套住，
-		// 运营必须能感知并介入（充值、放宽透支额度或人工核销）。
-		a.raiseAlert(tenantID, alertLevelError, "settle_overdraft", "订单结算透支超限",
-			"订单 "+strconv.FormatInt(orderID, 10)+" 结算金额 "+moneyText(amount)+
-				" 超过钱包透支上限 "+moneyText(limit)+"，当前余额 "+moneyText(balance)+
-				"，订单已转为待结算并进入重试队列，请及时处理。", "")
-		return fmt.Errorf("结算透支超限：余额 %d 分，本次扣款 %d 分", balance, delta)
-	}
 	// 结算幂等单号。服务端生成，客户端无法占用这个命名空间
 	// （充值/退款的客户端单号会被加上「类型:租户ID:」前缀，见 normalizeBizNo）。
 	bizNo := "CS" + strconv.FormatInt(orderID, 10)
@@ -701,11 +689,11 @@ func (a *App) settleOrder(orderID int64) error {
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, tenantID, wid, tuID, "consume", -delta, after, "system", "", settleRemark, 0, bizNo, now()); err != nil {
 		return err
 	}
-	// 余额用原子扣减并带透支守卫：避免并发下的读-改-写丢更新，
-	// 也保证余额不会被扣穿到透支上限以下。
-	// delta 为负时这条语句等价于「加钱」，守卫自动满足。
+	// 余额用原子增量更新，避免并发下的读-改-写丢更新。
+	// 结算允许负余额，所以这里不设余额下限守卫（启动/退款路径仍各自守卫）。
+	// delta 为负时这条语句等价于「加钱」（退回多收）。
 	res, err := tx.Exec(`UPDATE wallets SET balance_cents=balance_cents-?,updated_at=?
-		WHERE id=? AND balance_cents-?>=?`, delta, now(), wid, delta, -limit)
+		WHERE id=?`, delta, now(), wid)
 	if err != nil {
 		return err
 	}
