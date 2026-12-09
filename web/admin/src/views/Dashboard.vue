@@ -24,6 +24,7 @@ import { pilesApi } from '@/api/piles'
 import { reportsApi } from '@/api/reports'
 import { walletsApi } from '@/api/wallets'
 import { formatCents } from '@/utils/format'
+import { errorText } from '@/utils/error'
 
 interface Stat {
   label: string
@@ -34,9 +35,6 @@ const auth = useAuthStore()
 const loading = ref(false)
 const stats = ref<Stat[]>([])
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '加载失败'
-}
 
 async function load() {
   loading.value = true

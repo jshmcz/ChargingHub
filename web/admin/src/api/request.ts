@@ -31,6 +31,49 @@ function buildQuery(params?: Record<string, QueryValue>): string {
   return query ? `?${query}` : ''
 }
 
+/**
+ * 会话过期处理：清本地登录态并跳登录页，**带上原路径**。
+ *
+ * 为什么必须带 redirect：
+ * 会话过期往往发生在用户填完一长串表单、点了提交的那一刻。
+ * 直接跳 /login 的话，用户重新登录后被扔回首页，
+ * 刚才填的内容全部消失 —— 客服每天要接一堆「我填了半天点了提交就没了」。
+ * 带上原路径，登录后自动回到那一页继续。
+ *
+ * 用 sessionStorage 而不是 query：query 会把路径暴露在浏览器历史、
+ * 书签与 Referer 头里（路径里可能带订单号等标识），
+ * sessionStorage 只在当前标签页有效，登录后读一次即清。
+ */
+const REDIRECT_KEY = 'charginghub_redirect'
+
+function storeRedirect(path: string): void {
+  try {
+    // 不记录登录页自身，避免「登录页 → 登录页」的循环。
+    if (!path || path.startsWith('/login')) return
+    sessionStorage.setItem(REDIRECT_KEY, path)
+  } catch {
+    // 隐私模式下 sessionStorage 可能不可用，忽略即可（只是少了回跳）。
+  }
+}
+
+/** 取出并清除待回跳路径。 */
+export function consumeRedirect(): string {
+  try {
+    const v = sessionStorage.getItem(REDIRECT_KEY) || ''
+    sessionStorage.removeItem(REDIRECT_KEY)
+    return v
+  } catch {
+    return ''
+  }
+}
+
+function redirectToLogin(): void {
+  const path = window.location.pathname + window.location.search
+  storeRedirect(path)
+  localStorage.removeItem(TOKEN_KEY)
+  window.location.href = '/login'
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const url = `${getBaseUrl()}${path}`
   const headers = new Headers(init.headers)
@@ -56,8 +99,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     // 非登录接口的 401 才是真正的会话过期。
     const isLogin = path.includes('/login')
     if (!isLogin) {
-      localStorage.removeItem(TOKEN_KEY)
-      window.location.href = '/login'
+      redirectToLogin()
       throw new ApiError(401, '登录已过期，请重新登录')
     }
     let message = '账号或密码错误'
@@ -112,8 +154,7 @@ export const http = {
     if (token) headers.set('Authorization', `Bearer ${token}`)
     const response = await fetch(url, { headers })
     if (response.status === 401) {
-      localStorage.removeItem(TOKEN_KEY)
-      window.location.href = '/login'
+      redirectToLogin()
       throw new ApiError(401, '登录已过期，请重新登录')
     }
     if (!response.ok) {

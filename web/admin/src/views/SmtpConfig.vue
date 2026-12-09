@@ -98,6 +98,7 @@ import { smtpApi } from '@/api/smtp'
 import { tenantsApi } from '@/api/tenants'
 import { inferSmtpPreset } from '@/utils/smtp'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 interface SmtpForm {
   email: string
@@ -146,9 +147,6 @@ function applyPreset(): void {
   if (!form.from) form.from = form.email
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
 
 async function load(): Promise<void> {
   const tenantId = auth.isSuper ? selectedTenantId.value || undefined : undefined

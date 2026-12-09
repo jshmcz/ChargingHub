@@ -71,6 +71,7 @@ import { reportsApi } from '@/api/reports'
 import type { Ledger } from '@/api/types'
 import { formatCents, formatDate, ledgerKindText } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 const auth = useAuthStore()
 const loading = ref(false)
@@ -83,9 +84,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '加载失败'
-}
 
 async function load() {
   loading.value = true

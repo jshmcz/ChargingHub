@@ -56,6 +56,7 @@ import { notificationsApi } from '@/api/notifications'
 import type { Notification } from '@/api/types'
 import { formatDate, notifyEventText } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 function notifyStatusText(status: string): string {
   const map: Record<string, string> = {
@@ -80,9 +81,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '加载失败'
-}
 
 async function load() {
   loading.value = true

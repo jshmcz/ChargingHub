@@ -80,6 +80,7 @@ import { tenantsApi } from '@/api/tenants'
 import type { Tenant } from '@/api/types'
 import { formatDate } from '@/utils/format'
 import { passwordStrengthError } from '@/utils/password'
+import { errorText } from '@/utils/error'
 
 const loading = ref(false)
 const list = ref<Tenant[]>([])
@@ -89,9 +90,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
 
 async function load() {
   loading.value = true

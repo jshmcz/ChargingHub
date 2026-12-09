@@ -47,6 +47,17 @@ body {
   height: calc(100% - 60px);
 }
 
+/* 菜单项标题：文字 + 未读红点 */
+.menu-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.menu-badge {
+  transform: translateY(-1px);
+}
+
 .app-header {
   display: flex;
   align-items: center;

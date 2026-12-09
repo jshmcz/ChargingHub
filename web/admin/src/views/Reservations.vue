@@ -65,6 +65,7 @@ import { reservationsApi } from '@/api/reservations'
 import type { Reservation } from '@/api/types'
 import { formatDate } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 const auth = useAuthStore()
 const loading = ref(false)
@@ -76,9 +77,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
 
 async function load() {
   loading.value = true

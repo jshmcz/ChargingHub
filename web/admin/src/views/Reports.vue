@@ -127,6 +127,7 @@ import { ElMessage } from 'element-plus'
 import { reportsApi } from '@/api/reports'
 import type { OrdersReportRow, ReconciliationRow } from '@/api/reports'
 import { formatCents } from '@/utils/format'
+import { errorText } from '@/utils/error'
 
 interface Stat {
   label: string
@@ -145,9 +146,6 @@ const orderRows = ref<OrdersReportRow[]>([])
 const orderLabel = ref('日期')
 const reconRows = ref<ReconciliationRow[]>([])
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '加载失败'
-}
 
 function dateRange(): { from?: string; to?: string } | undefined {
   if (!range.value || range.value.length !== 2) return undefined

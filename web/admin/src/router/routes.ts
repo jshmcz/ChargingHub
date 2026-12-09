@@ -89,4 +89,28 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/Notifications.vue'),
     meta: { title: '通知记录', icon: 'Bell', roles: ['super', 'tenant_admin', 'operator', 'user'] },
   },
+  {
+    path: '/messages',
+    name: 'Messages',
+    component: () => import('@/views/Messages.vue'),
+    meta: { title: '站内信', icon: 'ChatDotRound', roles: ['super', 'tenant_admin', 'operator', 'user'] },
+  },
+  {
+    path: '/alerts',
+    name: 'Alerts',
+    component: () => import('@/views/Alerts.vue'),
+    meta: { title: '告警中心', icon: 'Warning', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
+    path: '/device-commands',
+    name: 'DeviceCommands',
+    component: () => import('@/views/DeviceCommands.vue'),
+    meta: { title: '设备指令', icon: 'Promotion', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
+    path: '/audit-logs',
+    name: 'AuditLogs',
+    component: () => import('@/views/AuditLogs.vue'),
+    meta: { title: '审计日志', icon: 'Document', roles: ['super', 'tenant_admin'] },
+  },
 ]

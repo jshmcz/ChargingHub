@@ -13,7 +13,22 @@
       >
         <el-menu-item v-for="item in menus" :key="item.path" :index="item.path">
           <el-icon><component :is="item.meta?.icon" /></el-icon>
-          <template #title>{{ item.meta?.title }}</template>
+          <template #title>
+            <span class="menu-title">
+              {{ item.meta?.title }}
+              <!--
+                站内信未读红点。
+                早期站内信只在消息页内部显示未读数，用户根本不知道有新消息，
+                于是「余额预警」「订单异常提醒」这类消息从来没人看。
+              -->
+              <el-badge
+                v-if="item.name === 'Messages' && unreadMessages > 0"
+                :value="unreadMessages"
+                :max="99"
+                class="menu-badge"
+              />
+            </span>
+          </template>
         </el-menu-item>
       </el-menu>
     </el-aside>
@@ -62,12 +77,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { appRoutes } from '@/router/routes'
 import { authApi } from '@/api/auth'
+import { messagesApi } from '@/api/alerts'
 import type { Role } from '@/api/types'
 import { passwordStrengthError } from '@/utils/password'
 
@@ -80,14 +96,37 @@ function updateCollapse() {
   isCollapsed.value = window.innerWidth < 900
 }
 
+// 站内信未读数（导航栏红点）。
+const unreadMessages = ref(0)
+let unreadTimer: number | undefined
+
+async function refreshUnread(): Promise<void> {
+  try {
+    const res = await messagesApi.unreadCount()
+    unreadMessages.value = res.unread ?? 0
+  } catch {
+    // 角标不是关键路径，取不到就保持原值，不打扰用户。
+  }
+}
+
 onMounted(() => {
   updateCollapse()
   window.addEventListener('resize', updateCollapse)
+  void refreshUnread()
+  // 每分钟刷新一次红点。
+  unreadTimer = window.setInterval(() => void refreshUnread(), 60000)
 })
 
 onUnmounted(() => {
   window.removeEventListener('resize', updateCollapse)
+  if (unreadTimer) window.clearInterval(unreadTimer)
 })
+
+// 切换页面后立即刷新：站内信页会把消息标记为已读，回来时红点要同步归零。
+watch(
+  () => route.path,
+  () => void refreshUnread(),
+)
 
 const roleLabel = computed(() => {
   const labels: Record<Role | '', string> = {

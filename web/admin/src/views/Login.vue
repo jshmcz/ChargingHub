@@ -39,6 +39,7 @@ import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
+import { consumeRedirect } from '@/api/request'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -67,8 +68,17 @@ async function handleLogin() {
       password: form.password,
     })
     ElMessage.success('登录成功')
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/dashboard'
-    router.replace(redirect)
+    // 回跳优先级：
+    //   1. URL 上的 ?redirect=（H5 端用这个）
+    //   2. sessionStorage 里存的路径（PC 端会话过期时由 request.ts 写入）
+    //   3. 默认首页
+    // 两处都没有才回首页 —— 否则会话过期后用户填了一半的表单就白填了。
+    const fromQuery = typeof route.query.redirect === 'string' ? route.query.redirect : ''
+    const fromStorage = consumeRedirect()
+    const target = fromQuery || fromStorage || '/dashboard'
+    // 只允许站内相对路径，防止 open redirect（?redirect=https://evil.com）。
+    const safe = target.startsWith('/') && !target.startsWith('//') ? target : '/dashboard'
+    router.replace(safe)
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '登录失败')
   } finally {

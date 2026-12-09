@@ -49,10 +49,25 @@
         <el-table-column label="损耗率" width="80">
           <template #default="{ row }">{{ row.lossPercent ? `${row.lossPercent}%` : '-' }}</template>
         </el-table-column>
+        <el-table-column label="计费规则" min-width="170">
+          <template #default="{ row }">
+            <div v-if="row.freeMinutes" class="text-small">免单 {{ row.freeMinutes }} 分钟</div>
+            <div v-if="row.minFeeCents" class="text-small">起步 {{ centsToYuan(row.minFeeCents).toFixed(2) }} 元</div>
+            <div v-if="row.maxFeeCents" class="text-small">封顶 {{ centsToYuan(row.maxFeeCents).toFixed(2) }} 元</div>
+            <span v-if="!row.freeMinutes && !row.minFeeCents && !row.maxFeeCents" class="text-muted">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="联系方式" min-width="130">
+          <template #default="{ row }">
+            <div>{{ row.contactPhone || '-' }}</div>
+            <div v-if="row.businessHours" class="text-muted text-small">{{ row.businessHours }}</div>
+          </template>
+        </el-table-column>
         <el-table-column prop="defaultStartTime" label="默认启动" width="100" />
-        <el-table-column v-if="auth.isStaff" label="操作" width="100" fixed="right">
+        <el-table-column v-if="auth.isStaff" label="操作" width="140" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
+            <el-button link type="danger" @click="removeStation(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -138,7 +153,56 @@
               <div class="form-hint">本场站允许的余额透支上限；0 = 用系统默认 200 元</div>
             </el-form-item>
           </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="场站联系电话">
+              <el-input v-model="form.contactPhone" placeholder="如 400-123-4567" />
+              <div class="form-hint">展示给用户，用于场站求助</div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="营业时间">
+              <el-input v-model="form.businessHours" placeholder="如 00:00-24:00 或 08:00-22:00" />
+              <div class="form-hint">展示给用户；留空表示全天开放</div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="经度">
+              <el-input-number v-model="form.lng" :min="-180" :max="180" :precision="6" :controls="false" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="纬度">
+              <el-input-number v-model="form.lat" :min="-90" :max="90" :precision="6" :controls="false" style="width: 100%" />
+              <div class="form-hint">用于地图定位与「按距离排序」；经纬度均为 0 表示未配置</div>
+            </el-form-item>
+          </el-col>
         </el-row>
+
+        <el-divider content-position="left">计费规则</el-divider>
+        <el-row :gutter="16">
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="免单时长(分钟)">
+              <el-input-number v-model="form.freeMinutes" :min="0" :max="1440" style="width: 100%" />
+              <div class="form-hint">订单前 N 分钟免电费；0 = 不免单</div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="起步价(元)">
+              <el-input-number v-model="form.minFeeYuan" :min="0" :max="10000" :precision="2" style="width: 100%" />
+              <div class="form-hint">电费低于此值按此值收取；0 = 不启用</div>
+            </el-form-item>
+          </el-col>
+          <el-col :xs="24" :sm="12">
+            <el-form-item label="封顶价(元)">
+              <el-input-number v-model="form.maxFeeYuan" :min="0" :max="10000" :precision="2" style="width: 100%" />
+              <div class="form-hint">单笔订单电费上限；0 = 不封顶</div>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <div class="tariff-hint">
+          这三项规则只作用于电费（服务费按度收取，不参与），并在用户启动充电时随费率一起冻结 —— 充电期间修改不影响已开始的订单。
+          生效顺序：免单折减 → 起步价抬底 → 封顶封顶。
+        </div>
 
         <el-divider content-position="left">充电资费</el-divider>
         <el-row :gutter="16">
@@ -222,13 +286,14 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
+import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { stationsApi } from '@/api/stations'
 import { tenantsApi } from '@/api/tenants'
 import type { StationInput, TariffPeriodInput } from '@/api/stations'
 import type { Station } from '@/api/types'
 import { centsToYuan, formatCents, yuanToCents } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 interface AreaNode { value: string; label: string; children?: AreaNode[] }
 interface PeriodForm { name: string; start: string; end: string; priceYuan: number; serviceYuan: number }
@@ -244,9 +309,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
 
 async function load() {
   loading.value = true
@@ -316,6 +378,13 @@ const form = reactive({
   warnYuan: 30,
   preAuthYuan: 0,
   maxOverdraftYuan: 0,
+  contactPhone: '',
+  businessHours: '',
+  lng: 0,
+  lat: 0,
+  freeMinutes: 0,
+  minFeeYuan: 0,
+  maxFeeYuan: 0,
   tariffMode: 'flat' as 'flat' | 'tou',
   priceYuan: 1.5,
   serviceYuan: 0,
@@ -382,6 +451,8 @@ function openCreate() {
     name: '', address: '', areaCodes: [], defaultStartTime: '22:00',
     settlementTimeoutHours: 24, startYuan: 50, stopYuan: 20, warnYuan: 30,
     preAuthYuan: 0, maxOverdraftYuan: 0,
+    contactPhone: '', businessHours: '', lng: 0, lat: 0,
+    freeMinutes: 0, minFeeYuan: 0, maxFeeYuan: 0,
     tariffMode: 'flat', priceYuan: 1.5, serviceYuan: 0, lossPercent: 0,
     periods: defaultPeriods(),
   })
@@ -401,6 +472,13 @@ async function openEdit(row: Station) {
     warnYuan: centsToYuan(row.warnThresholdCents),
     preAuthYuan: centsToYuan(row.preAuthCents ?? 0),
     maxOverdraftYuan: centsToYuan(row.maxOverdraftCents ?? 0),
+    contactPhone: row.contactPhone ?? '',
+    businessHours: row.businessHours ?? '',
+    lng: row.lng ?? 0,
+    lat: row.lat ?? 0,
+    freeMinutes: row.freeMinutes ?? 0,
+    minFeeYuan: centsToYuan(row.minFeeCents ?? 0),
+    maxFeeYuan: centsToYuan(row.maxFeeCents ?? 0),
     tariffMode: row.tariffMode === 'tou' ? 'tou' : 'flat',
     priceYuan: centsToYuan(row.priceCentsPerKwh ?? 150),
     serviceYuan: centsToYuan(row.serviceFeeCentsPerKwh ?? 0),
@@ -422,6 +500,25 @@ async function openEdit(row: Station) {
     }
   }
   dialogVisible.value = true
+}
+
+async function removeStation(row: Station) {
+  try {
+    await ElMessageBox.confirm(
+      `确认删除场站「${row.name}」？场站下仍有充电桩、充电枪或订单时无法删除。`,
+      '删除场站',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await stationsApi.remove(row.id)
+    ElMessage.success('场站已删除')
+    await load()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
 }
 
 async function save() {
@@ -452,6 +549,13 @@ async function save() {
     warnThresholdCents: yuanToCents(form.warnYuan),
     preAuthCents: yuanToCents(form.preAuthYuan),
     maxOverdraftCents: yuanToCents(form.maxOverdraftYuan),
+    contactPhone: form.contactPhone,
+    businessHours: form.businessHours,
+    lng: form.lng,
+    lat: form.lat,
+    freeMinutes: form.freeMinutes,
+    minFeeCents: yuanToCents(form.minFeeYuan),
+    maxFeeCents: yuanToCents(form.maxFeeYuan),
     priceCentsPerKwh: yuanToCents(form.priceYuan),
     serviceFeeCentsPerKwh: yuanToCents(form.serviceYuan),
     lossPercent: form.lossPercent,

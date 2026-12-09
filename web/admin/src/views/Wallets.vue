@@ -98,7 +98,13 @@
           <span class="user-display">{{ opUserLabel }}</span>
         </el-form-item>
         <el-form-item label="金额(元)" prop="amountYuan">
-          <el-input-number v-model="form.amountYuan" :min="0.01" :precision="2" style="width: 100%" />
+          <el-input-number
+            v-model="form.amountYuan"
+            :min="0.01"
+            :max="MAX_AMOUNT_YUAN"
+            :precision="2"
+            style="width: 100%"
+          />
         </el-form-item>
         <el-form-item label="方式" prop="method">
           <el-select v-model="form.method" style="width: 100%">
@@ -135,6 +141,7 @@ import type { WalletOpPayload } from '@/api/wallets'
 import type { Wallet } from '@/api/types'
 import { formatCents, yuanToCents } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
+import { errorText } from '@/utils/error'
 
 const auth = useAuthStore()
 const loading = ref(false)
@@ -147,9 +154,6 @@ const pagedList = computed(() =>
   list.value.slice((page.value - 1) * pageSize, page.value * pageSize),
 )
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败'
-}
 
 async function load() {
   loading.value = true
@@ -192,8 +196,36 @@ const form = reactive({
 })
 const opUserLabel = ref('')
 
+/**
+ * 单次充值/退款金额上限（元），与后端 maxWalletAmountCents（100 万元）一致。
+ *
+ * 前端不限制的话，用户能输入 999999999 元，点提交后端才报「单次金额超出上限」——
+ * 白填一遍。放在输入框上限制 + 校验提示，问题在输入时就暴露。
+ */
+const MAX_AMOUNT_YUAN = 1_000_000
+
 const rules: FormRules = {
-  amountYuan: [{ required: true, message: '请输入金额', trigger: 'blur' }],
+  amountYuan: [
+    { required: true, message: '请输入金额', trigger: 'blur' },
+    {
+      validator: (_rule, value: number, callback) => {
+        if (value === undefined || value === null) {
+          callback(new Error('请输入金额'))
+          return
+        }
+        if (value <= 0) {
+          callback(new Error('金额必须大于 0'))
+          return
+        }
+        if (value > MAX_AMOUNT_YUAN) {
+          callback(new Error(`单次金额不能超过 ${MAX_AMOUNT_YUAN} 元`))
+          return
+        }
+        callback()
+      },
+      trigger: 'blur',
+    },
+  ],
 }
 
 function openOp(type: 'recharge' | 'refund', row: Wallet) {
