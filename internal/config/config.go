@@ -17,8 +17,16 @@ type Config struct {
 	MobileDir  string
 	// AdminInitialPassword 仅用于首次部署创建超管，未设置时生成一次性随机口令。
 	AdminInitialPassword string
-	// CORSOrigin 允许的跨域来源；留空表示不限制（仅建议内网开发时使用）。
+	// CORSOrigin 允许的跨域来源；逗号分隔。
+	//
+	// 未配置时**默认拒绝一切跨域**（不下发 Access-Control-Allow-Origin）。
+	// 早期实现是「留空即放开 *」，于是任意站点都能跨域读取未鉴权端点，
+	// token 一旦泄漏到前端存储，恶意页面可直接读写数据。
+	// 确需放开时用 CORS_ALLOW_ALL=true 显式声明（仅建议内网自用）。
 	CORSOrigin string
+	// CORSAllowAll 显式允许任意来源跨域（Access-Control-Allow-Origin: *）。
+	// 默认关闭。打开前请确认服务不会暴露在公网。
+	CORSAllowAll bool
 	// AllowInsecureSecret 允许使用弱 SECRET_KEY 启动（仅本地开发）。
 	AllowInsecureSecret bool
 	// ChargeStaleMinutes 充电订单的「无上报看门狗」时限（分钟）。
@@ -81,6 +89,7 @@ func Load() Config {
 		MobileDir:            env("MOBILE_DIR", "web/mobile/dist"),
 		AdminInitialPassword: env("ADMIN_INITIAL_PASSWORD", ""),
 		CORSOrigin:           env("CORS_ORIGIN", ""),
+		CORSAllowAll:         strings.EqualFold(env("CORS_ALLOW_ALL", ""), "true"),
 		AllowInsecureSecret:  strings.EqualFold(env("ALLOW_INSECURE_SECRET", ""), "true"),
 		ChargeStaleMinutes:  envInt("CHARGE_STALE_MINUTES", 30),
 		LoginMaxAccountFails: envInt("LOGIN_MAX_ACCOUNT_FAILS", DefaultLoginMaxAccountFails),
