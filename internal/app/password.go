@@ -25,19 +25,83 @@ type resetPasswordReq struct {
 }
 
 // minPasswordLength 口令最小长度。
-const minPasswordLength = 6
+const minPasswordLength = 8
 
-// validatePasswordStrength 校验口令强度：长度达标且不是常见弱口令。
+// weakPasswords 常见弱口令（比对时统一转小写）。
+//
+// 这些口令在任何租户、任何系统里都是第一批被字典爆破命中的，
+// 因此无论从哪条路径设置都必须拒绝 —— 只要有一条路径放过，
+// 攻击者就会走那条路径。
+var weakPasswords = map[string]bool{
+	"admin123": true, "admin1234": true, "adminadmin": true, "administrator": true,
+	"password": true, "password1": true, "password123": true, "passw0rd": true,
+	"123456": true, "1234567": true, "12345678": true, "123456789": true, "1234567890": true,
+	"111111": true, "11111111": true, "000000": true, "00000000": true,
+	"abc123": true, "abc12345": true, "a123456": true, "qwerty": true, "qwerty123": true,
+	"letmein": true, "welcome": true, "welcome1": true, "iloveyou": true,
+	"admin@123": true, "root": true, "root123": true, "test": true, "test123": true,
+	"guest": true, "guest123": true, "user": true, "user123": true,
+	"chg123456": true, "charging": true, "charging123": true, "lunatv123": true,
+}
+
+// validatePasswordStrength 校验口令强度，失败时返回带 400 状态码的业务错误。
+//
+// 本函数是**所有**设置口令路径的唯一入口：
+//   - 登录态自助改密（changePassword）
+//   - 管理员重置口令（resetPassword）
+//   - 创建充电用户（createUser）
+//   - 创建租户并设置管理员初始口令（createTenant）
+//
+// 早期实现只在改密/重置两条路径调用，创建路径完全绕过 ——
+// 于是「新建的账号」用的是运营随手敲的弱口令，
+// 而「改过的账号」才是强口令，安全性取决于用户走哪条路，这没有意义。
 func validatePasswordStrength(pwd string) error {
-	pwd = strings.TrimSpace(pwd)
-	if len(pwd) < minPasswordLength {
-		return fail(400, "密码长度至少 "+itoa(minPasswordLength)+" 位")
-	}
-	switch strings.ToLower(pwd) {
-	case "admin123", "123456", "password", "admin", "111111", "000000", "abc123":
-		return fail(400, "密码过于简单，请更换")
+	if msg := passwordStrengthError(pwd); msg != "" {
+		return fail(400, msg)
 	}
 	return nil
+}
+
+// passwordStrengthError 返回口令不合规的原因；口令合规时返回空串。
+//
+// 与 validatePasswordStrength 的区别：后者返回带 HTTP 状态码的 apiError（供接口用），
+// 本函数返回纯文本原因（供启动流程用 —— 启动阶段没有 HTTP 响应，
+// 需要自己拼错误信息并终止启动）。
+func passwordStrengthError(pwd string) string {
+	pwd = strings.TrimSpace(pwd)
+	if pwd == "" {
+		return "密码不能为空"
+	}
+	if len(pwd) < minPasswordLength {
+		return "密码长度至少 " + itoa(minPasswordLength) + " 位"
+	}
+	if weakPasswords[strings.ToLower(pwd)] {
+		return "密码过于简单，请更换"
+	}
+	// 纯数字/纯字母的口令在字典爆破里几乎与常见弱口令同级。
+	// 要求至少包含两类字符（数字、字母、符号中的任意两类），
+	// 可以在不强制用户记复杂组合的前提下把口令空间拉到可用量级。
+	hasLetter, hasDigit, hasSymbol := false, false, false
+	for _, c := range pwd {
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+			hasLetter = true
+		default:
+			hasSymbol = true
+		}
+	}
+	classes := 0
+	for _, ok := range []bool{hasLetter, hasDigit, hasSymbol} {
+		if ok {
+			classes++
+		}
+	}
+	if classes < 2 {
+		return "密码需至少包含字母、数字、符号中的两类"
+	}
+	return ""
 }
 
 func itoa(n int) string {
