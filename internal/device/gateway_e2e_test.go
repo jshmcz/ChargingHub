@@ -582,3 +582,57 @@ func TestPeriodAtMinHandlesDuplicatedNames(t *testing.T) {
 		}
 	}
 }
+
+// TestSettledOrderRetransmitAnomalyDedup 回归：已结算订单的 0x3B 补送若电量偏低，
+// 桩端会因未收到 ack 而反复重传（协议最多 3 次）。此类差异只应记一条 anomaly，
+// 且每次都必须回 0x00 让桩端清账 —— 否则：
+//   - 异常表被同一笔差异刷屏，人工对账被淹没；
+//   - 某一轮回 0x01 会让桩端放弃重传、本地账单永久滞留。
+//
+// 生产库 v7 迁移在 order_anomalies 上建了业务键唯一索引，
+// recordAnomaly 用 INSERT OR IGNORE；这里显式建同名索引模拟生产库。
+func TestSettledOrderRetransmitAnomalyDedup(t *testing.T) {
+	dc, db, nextReply := newTestPeer(t, "32068400000001")
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_anomaly_dedup
+		ON order_anomalies(order_id,device_no,reason,reported_wh,booked_wh)`); err != nil {
+		t.Fatal(err)
+	}
+	// 已结算订单账面 10000 Wh，桩端补送 5000 Wh（偏低）。
+	if _, err := db.Exec(`INSERT INTO orders(id,gun_id,status,start_at,trade_no,energy_wh,end_at)
+		VALUES(1,1,'settled',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'',10000,strftime('%Y-%m-%dT%H:%M:%SZ','now'))`); err != nil {
+		t.Fatal(err)
+	}
+
+	frame := func() Frame {
+		b := make([]byte, 158)
+		copy(b[0:16], noToBCD(testFlowNo, 16))
+		copy(b[16:23], noToBCD("32068400000001", 7))
+		b[23] = 0x01
+		copy(b[112:116], putLE32(50000)) // 表计总电量 0.0001 度 → 50000 = 5 度 = 5000 Wh
+		return Frame{Seq: 1, Cmd: 0x3B, Body: b}
+	}
+
+	gw := NewGateway(db)
+	for i := 0; i < 3; i++ {
+		gw.handleTransaction(dc, frame())
+		raw := nextReply()
+		if raw == nil {
+			t.Fatalf("第 %d 次补送没有 0x40 应答", i+1)
+		}
+		f, err := parseFrame(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Body) < 17 || f.Body[16] != 0x00 {
+			t.Fatalf("第 %d 次补送 ack=%v want 0x00", i+1, f.Body)
+		}
+	}
+
+	var anomalies int
+	if err := db.QueryRow(`SELECT count(*) FROM order_anomalies WHERE order_id=1`).Scan(&anomalies); err != nil {
+		t.Fatal(err)
+	}
+	if anomalies != 1 {
+		t.Fatalf("同一差异重传 3 次记了 %d 条 anomaly，want 1", anomalies)
+	}
+}
