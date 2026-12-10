@@ -175,7 +175,7 @@ type pileImportItem struct {
 
 func (a *App) importPiles(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		StationID int64           `json:"stationId"`
+		StationID int64            `json:"stationId"`
 		Items     []pileImportItem `json:"items"`
 		// Text 是纯文本导入格式：每行一条，用逗号 / 空格 / 制表符分隔。
 		// 第一列是桩编号（可留空由平台自动生成），第二列是枪数量（可留空，默认 1）。
@@ -517,6 +517,25 @@ func (a *App) refundOrder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	// 累计退款上限必须在锁内、事务里**重新读取**：
+	// 上面的 refunded 是在 a.mu.Lock() 之前用 a.DB 读的，两个并发退单会
+	// 各自读到「还没退过」的旧值而双双通过校验；退单号又是每次随机生成，
+	// 幂等检查挡不住第二笔 —— 结果累计退款突破订单实收，平台多退钱。
+	// 这里在持锁的事务内用 tx 重新 SUM，读到的是前一笔已提交的退款，
+	// 超限时整笔回滚，保证「累计退款 <= 实收」的资金不变量。
+	var refundedInTx int64
+	if err = tx.QueryRow(`SELECT COALESCE(SUM(l.amount_cents),0) FROM wallet_ledgers l
+		WHERE l.tenant_user_id=? AND l.tenant_id=?
+		AND l.kind='refund' AND l.biz_no LIKE 'OR:'||?||':%'`, tuID, tenantID, id).Scan(&refundedInTx); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if refundedInTx+req.AmountCents > paid {
+		writeErr(w, fail(409, "退单金额超过该订单可退金额（剩余 "+
+			moneyText(paid-refundedInTx)+"）"))
+		return
+	}
+
 	var wid, balance, frozen int64
 	if err = tx.QueryRow(`SELECT id,balance_cents,frozen_cents FROM wallets WHERE tenant_id=? AND tenant_user_id=?`,
 		tenantID, tuID).Scan(&wid, &balance, &frozen); err != nil {
