@@ -102,6 +102,12 @@ export const appRoutes: RouteRecordRaw[] = [
     meta: { title: '告警中心', icon: 'Warning', roles: ['super', 'tenant_admin', 'operator'] },
   },
   {
+    path: '/anomalies',
+    name: 'Anomalies',
+    component: () => import('@/views/Anomalies.vue'),
+    meta: { title: '账实差异', icon: 'DocumentChecked', roles: ['super', 'tenant_admin', 'operator'] },
+  },
+  {
     path: '/device-commands',
     name: 'DeviceCommands',
     component: () => import('@/views/DeviceCommands.vue'),

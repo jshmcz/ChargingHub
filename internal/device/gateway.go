@@ -762,8 +762,11 @@ func (g *Gateway) handleTransaction(dc *devConn, f Frame) {
 // recordAnomaly 记录「平台账面与桩端上报不一致」的异常，供人工对账。
 // 早期这类差异只写 stdout，容器重启或日志轮转后即丢失，
 // 现场最常见的「桩屏 35.00 元、平台账单 33.20 元」没有任何可比对的数据。
+//
+// 用 INSERT OR IGNORE：同一笔差异桩端可能重传多次（v7 迁移建了业务键唯一索引），
+// 重复上报不该刷屏异常表，也不该因为唯一约束冲突往日志里刷错误。
 func (g *Gateway) recordAnomaly(orderID int64, deviceNo, reason string, reportedWh, bookedWh int64) {
-	if _, err := g.DB.Exec(`INSERT INTO order_anomalies(order_id,device_no,reason,reported_wh,booked_wh,created_at)
+	if _, err := g.DB.Exec(`INSERT OR IGNORE INTO order_anomalies(order_id,device_no,reason,reported_wh,booked_wh,created_at)
 		VALUES(?,?,?,?,?,?)`, orderID, deviceNo, reason, reportedWh, bookedWh, nowStr()); err != nil {
 		g.log.Printf("record anomaly for order %d failed: %v", orderID, err)
 	}

@@ -362,6 +362,9 @@ CREATE TABLE IF NOT EXISTS order_anomalies (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_anomaly_order ON order_anomalies(order_id, id);
+-- 注意：防重复刷表的唯一索引 idx_anomaly_dedup 由 v7 迁移创建，
+-- 不放在这里 —— 存量库可能已有重复行，若在建表阶段就加唯一索引，
+-- OpenDB 会在迁移执行前直接失败，连清理重复行的机会都没有。
 CREATE TABLE IF NOT EXISTS platform_configs (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL DEFAULT '',
@@ -463,7 +466,7 @@ CREATE INDEX IF NOT EXISTS idx_vcode_phone ON verification_codes(phone, purpose)
 // 每个迁移带一个版本号，迁移框架按版本号升序执行、只执行比当前版本新的。
 // user_version 是 SQLite 内置的整数头，存的是「文件格式版本」，
 // 但它就是干这个用的 —— 社区普遍这么用，且不额外占空间。
-const schemaVersion = 6
+const schemaVersion = 7
 
 func OpenDB(cfg config.Config) (*sql.DB, error) {
 	if dir := filepath.Dir(cfg.DBPath); dir != "." && dir != "" {
@@ -535,6 +538,7 @@ var migrations = []migration{
 	{version: 4, name: "timestamps_to_utc", apply: migrateTimestampsToUTC},
 	{version: 5, name: "foreign_keys", apply: migrateForeignKeys},
 	{version: 6, name: "realtime_charge", apply: migrateRealtimeCharge},
+	{version: 7, name: "anomaly_dedup", apply: migrateAnomalyDedup},
 }
 
 // dbVersion 读取当前结构版本号。
@@ -883,6 +887,32 @@ func migrateRealtimeCharge(db *sql.DB) error {
 	return nil
 }
 
+// migrateAnomalyDedup 给 order_anomalies 加防重复索引。
+//
+// 桩端重传同一笔「平台账面与桩端账单不一致」时，每次都会 INSERT 一条
+// 完全相同的记录；网络不稳时一笔差异能刷出几十条，运营看到的异常数
+// 完全失真，也没法判断到底是 1 次对账问题还是 100 次。
+// 先按业务键去重（保留最早一条的现场时间），再建唯一索引从根上防刷表。
+//
+// 幂等：重复执行时 DELETE 影响 0 行，CREATE UNIQUE INDEX IF NOT EXISTS 跳过。
+func migrateAnomalyDedup(db *sql.DB) error {
+	has, err := columnExists(db, "order_anomalies", "id")
+	if err != nil {
+		return err
+	}
+	if !has {
+		return nil // 极老库没有这张表，跳过。
+	}
+	if _, err = db.Exec(`DELETE FROM order_anomalies WHERE id NOT IN (
+		SELECT MIN(id) FROM order_anomalies
+		GROUP BY order_id, device_no, reason, reported_wh, booked_wh)`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_anomaly_dedup
+		ON order_anomalies(order_id, device_no, reason, reported_wh, booked_wh)`)
+	return err
+}
+
 // migrateUserEmailUnique 给 users.email 建唯一索引（部分唯一：只约束非空邮箱）。
 //
 // 为什么需要：
@@ -891,7 +921,7 @@ func migrateRealtimeCharge(db *sql.DB) error {
 //  2. 登录查询是 `WHERE phone=? OR email=?`，命中哪一行取决于 SQLite 的执行计划，
 //     邮箱重复时可能登录到**别人**的账号上 —— 这是直接的越权。
 //
-// 为什么用部分唯一索引（WHERE email <> ''）：
+// 为什么用部分唯一索引（WHERE email <> ”）：
 // email 允许为空串（多数用户不填邮箱），普通 UNIQUE 会让第二个空邮箱用户
 // 直接建不上索引。SQLite 的部分索引只约束满足条件的行，正好匹配这个语义。
 //

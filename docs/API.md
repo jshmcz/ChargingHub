@@ -69,6 +69,7 @@
 - `GET /api/stations?keyword=`；keyword 按场站名称、地址、地区、所属租户名模糊过滤（权限范围不变）。
 - `GET|POST /api/stations`；POST body：
   `{name,address,areaCode:"320106",areaName:"安徽省 / 合肥市 / 蜀山区",defaultStartTime:"22:00",startThresholdCents:5000,stopThresholdCents:2000,warnThresholdCents:3000,settlementTimeoutHours:24,priceCentsPerKwh:150,serviceFeeCentsPerKwh:50,lossPercent:5,tariffMode:"flat",preAuthCents:0,maxOverdraftCents:0,contactPhone:"",businessHours:"",lng:0,lat:0,freeMinutes:0,minFeeCents:0,maxFeeCents:0,periods:[]}`
+  - `stopThresholdCents`：**强制下限 2000 分（20 元）**，传入更低值（含 0/负数）一律抬到 2000；若库里已有旧配置低于下限，调度器判定时也按 2000 兜底。这是给用户留余量的硬底线。更新场站同样适用。
   - `preAuthCents`：**启动预扣（冻结）金额**，单位分，默认 0（不预扣）。启动充电时从用户钱包冻结这笔钱，可用余额随之下降；结算时按实际消费冲销、多余部分解冻。设为 0 表示保持旧行为（不做预扣）。
   - `maxOverdraftCents`：**本场站允许的最大透支额度**，单位分，默认 0 表示沿用系统默认（20000 分 = 200 元）。优先级：钱包自定义额度 > 场站配置 > 系统默认。**注意**：该额度目前只作配置留存，**结算不再据此挂起订单**——账单已确定即自动结算、允许写负余额，欠款由后续充值冲抵；启动门槛与断电阈值照旧拦截余额不足的用户。
   - `areaCode` 为 6 位行政区划码（PC 端按地址级联选择自动带出），是桩编号前缀。
@@ -145,6 +146,10 @@
   - 桩离线时指令排队，**10 分钟内有效**，过期不会执行。
   - 返回 `{deviceNo, command, delivered, message}`。
 - `GET /api/audit-logs?action=` → 审计日志（仅 `super` / `tenant_admin`）。
+  - `action=order_settle` 的 `detail` 含 `balanceAfter` 与 `NEGATIVE_BALANCE`（true/false）；为 true 时另有 `debtCents`（欠款金额），可按此筛选负余额结算单。
+- `GET /api/anomalies?orderId=&deviceNo=&reason=` → 桩屏与平台账单差异记录（仅 `super` / `tenant_admin` / `operator`）。
+  - 字段：`id`、`orderId`、`tenantId`、`deviceNo`、`reason`、`reportedWh`（桩端上报电量）、`bookedWh`（平台账面电量）、`createdAt`。
+  - 已结算订单的 0x3B 补送若电量低于账面，平台不改账，只记一条差异并给桩端回成功使其清账；同一差异重复上报只保留一条（业务键唯一索引，v7 迁移建立）。
   - 字段：`id`、`tenantId`、`operatorId`、`operatorRole`、`action`、`target`、`detail`、`ip`、`ua`、`createdAt`。
   - 审计表**只增不改**，保留 180 天，超期由调度器每日清理一次。
 
@@ -238,7 +243,7 @@ CSV 约定：UTF-8 **带 BOM**（Excel 打开中文不乱码）、CRLF 换行、
 5. **跨租户同手机号**：用户主档按手机号全局唯一，可在多个租户各有一份关联和独立钱包。关联规则：自助注册（`self_registered=1`）的账号可由租户管理员直接开通（开通后锁定在该租户）；其它已存在的平台账号只有平台超管能加入租户，租户管理员操作返回 403；平台超管账号本身不可加入任何租户。旧的「重输手机号二次确认」已废弃（手机号不构成所有权证明）。
 6. **编号**：桩号 = 6 位区划码 + 8 位流水 = 14 位；枪号 = 桩号 + 2 位枪序号 = 16 位；设备通信与展示统一用 16 位枪号。
 7. **二维码**：内容 = 全局域名 + `/m/#/charge?token=<随机令牌>`；扫码定位按令牌查库；域名由超管前置配置，改域名后旧码失效。
-8. **断电**：充电中**可用余额** < 场站 `stopThresholdCents`（默认 20 元）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
+8. **断电**：充电中**可用余额** < 场站 `stopThresholdCents`（默认 20 元，**硬下限 20 元**）自动断电并生成待结算订单；< `warnThresholdCents`（默认 30 元）发提醒。
 9. **退款**：仅退当前余额，且必须为未闭合订单保留足够的待扣金额。
    - 钱包有预扣冻结额时拒绝（冻结的钱已被订单占用，退走会导致结算透支）。
    - 未闭合订单按「预估待扣金额」折算额度：`charging` 与 `pending_settle`（0x3B 已确认终值）按表计电量 × 场站损耗与电价折算；`pending_settle` 但电量未确认（用户刚停止、0x3B 未到）按启动时的预扣额保守估算。

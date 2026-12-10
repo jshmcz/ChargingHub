@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// minStopThresholdCents 断电阈值硬下限（20 元）。
+// 低于这个值时，实时扣减会把余额花到见底才断电，
+// 与「充电流程始终给用户留一笔余量」的设计相悖。
+const minStopThresholdCents int64 = 2000
+
 type Station struct {
 	ID                    int64
 	TenantID              int64
@@ -114,8 +119,12 @@ func normalizeStation(req *stationReq) {
 	if req.StartThresholdCents <= 0 {
 		req.StartThresholdCents = 5000
 	}
-	if req.StopThresholdCents <= 0 {
-		req.StopThresholdCents = 2000
+	// 断电阈值强制不低于 20 元。
+	// 充电过程中余额实时扣减，阈值是「给用户留多少钱」的底线。
+	// 若允许配成 0/1 分，余额会被扣到见底才断电，等于开了免费充电窗口；
+	// 这个值必须在写入侧就卡死，不能只靠默认值的偶然正确。
+	if req.StopThresholdCents < minStopThresholdCents {
+		req.StopThresholdCents = minStopThresholdCents
 	}
 	if req.WarnThresholdCents <= 0 {
 		req.WarnThresholdCents = 3000

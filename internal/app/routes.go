@@ -100,6 +100,10 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/alerts", a.requireAuth(a.listAlerts))
 	mux.HandleFunc("POST /api/alerts/{id}/ack", a.requireAuth(tenantManage(a.ackAlert)))
 
+	// 桩屏与平台账单差异（order_anomalies）：运营对账出口。
+	// 异常表本身没有 tenant_id，接口内部 JOIN orders 做租户隔离。
+	mux.HandleFunc("GET /api/anomalies", a.requireAuth(tenantManage(a.listAnomalies)))
+
 	// 设备远程指令：协议早已实现（0x92 重启 / 0x58 计费模型），
 	// 但此前没有任何调用入口与查询接口，运营用不上。
 	mux.HandleFunc("GET /api/device-commands", a.requireAuth(tenantManage(a.listDeviceCommands)))

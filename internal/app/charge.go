@@ -723,10 +723,24 @@ func (a *App) settleOrder(orderID int64) error {
 		orderID, tenantID, tuID, energyWh, amount, paidRealtime, delta, balance, after)
 	// 结算是资金变动事件，必须进审计表。调度器/看门狗触发时没有 HTTP 请求，
 	// 直接用 writeAudit 记系统操作者（operator=0），人工结算的审计在 manualSettle 单独记。
+	//
+	// 结算允许负余额后，审计必须**显式标记**欠款场景：
+	// 只记 amount/delta 的话，运营在审计表里看不出哪几单产生了坏账，
+	// 只能逐笔去查流水。这里把 NEGATIVE_BALANCE / debtCents 写进 detail，
+	// 审计列表按 action=order_settle 过滤后即可一眼识别。
+	auditDetail := "amount=" + strconv.FormatInt(amount, 10) +
+		" energyWh=" + strconv.FormatInt(energyWh, 10) +
+		" paidRealtime=" + strconv.FormatInt(paidRealtime, 10) +
+		" delta=" + strconv.FormatInt(delta, 10) +
+		" balanceAfter=" + strconv.FormatInt(after, 10)
+	if after < 0 {
+		auditDetail += " NEGATIVE_BALANCE=true debtCents=" + strconv.FormatInt(-after, 10)
+	} else {
+		auditDetail += " NEGATIVE_BALANCE=false"
+	}
 	a.writeAudit(auditEntry{TenantID: tenantID, Operator: 0, Role: "system",
 		Action: auditSettle, Target: "order:" + strconv.FormatInt(orderID, 10),
-		Detail: "amount=" + strconv.FormatInt(amount, 10) + " energyWh=" + strconv.FormatInt(energyWh, 10) +
-			" paidRealtime=" + strconv.FormatInt(paidRealtime, 10) + " delta=" + strconv.FormatInt(delta, 10)})
+		Detail: auditDetail})
 	return nil
 }
 
@@ -902,7 +916,13 @@ func (a *App) schedulerTick() {
 		if err != nil {
 			continue
 		}
-		if wb.Available < v.stop {
+		// 存量脏数据兜底：写入侧的下限校验管不到升级前已落库的低阈值场站。
+		// 阈值配成 0/1 分时余额会被花到见底，必须在这里按硬下限判定。
+		stopThreshold := v.stop
+		if stopThreshold < minStopThresholdCents {
+			stopThreshold = minStopThresholdCents
+		}
+		if wb.Available < stopThreshold {
 			if p := a.stopOrderByScheduler(v.id, v.gid, "可用余额低于断电阈值，已自动停止"); p != nil {
 				deviceSends = append(deviceSends, p)
 			}

@@ -714,3 +714,61 @@ func ledgerKindText(s string) string {
 		return s
 	}
 }
+
+// listAnomalies 查询「平台账面与桩端上报不一致」的异常记录。
+//
+// 为什么需要这个接口：
+// 设备网关在 0x3B 补送等场景会把账实差异写进 order_anomalies，
+// 但此前只写不读 —— 运营只能让 DBA 查库才能看到「桩屏 35 元、平台 33.2 元」。
+// 埋了检测点却没有查询出口，等于没埋。这里把异常暴露给运营后台，
+// 并按租户隔离（异常表本身没有 tenant_id，必须 JOIN orders）。
+func (a *App) listAnomalies(w http.ResponseWriter, r *http.Request) {
+	s := current(r)
+	where := " WHERE 1=1"
+	var args []any
+	if s.Role != "super" {
+		where += " AND o.tenant_id=?"
+		args = append(args, s.TenantID)
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("orderId")); v != "" {
+		if id, err := strconv.ParseInt(v, 10, 64); err == nil {
+			where += " AND a.order_id=?"
+			args = append(args, id)
+		}
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("deviceNo")); v != "" {
+		where += " AND a.device_no=?"
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(r.URL.Query().Get("reason")); v != "" {
+		where += " AND a.reason=?"
+		args = append(args, v)
+	}
+	limit, offset := pageParams(r, 100, 500)
+	q := `SELECT a.id,a.order_id,a.device_no,a.reason,a.reported_wh,a.booked_wh,a.created_at,o.tenant_id
+		FROM order_anomalies a JOIN orders o ON o.id=a.order_id` + where +
+		` ORDER BY a.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := a.DB.Query(q, args...)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, orderID, reportedWh, bookedWh, tenantID int64
+		var deviceNo, reason, created string
+		if err = rows.Scan(&id, &orderID, &deviceNo, &reason, &reportedWh, &bookedWh, &created, &tenantID); err != nil {
+			writeErr(w, err)
+			return
+		}
+		out = append(out, map[string]any{
+			"id": id, "orderId": orderID, "tenantId": tenantID,
+			"deviceNo": deviceNo, "reason": reason,
+			"reportedWh": reportedWh, "bookedWh": bookedWh,
+			"createdAt": created,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
